@@ -5,6 +5,8 @@ minor versions may include breaking changes.
 
 ## Unreleased
 
+- Add optional local transcription and speech synthesis with OpenRouter text or an isolated Pi subscription companion. See [local speech](docs/local-speech.md) for the required setup and data boundaries.
+
 - Add opt-in OpenAI Realtime voice accounts for conversational calls. xAI remains the default. OpenAI supports human-answer handoff and menu navigation, plus scripted disclosure, greetings, operator speech and voicemail with an optional local Kokoro renderer.
 
 ## 0.2.0-beta.2

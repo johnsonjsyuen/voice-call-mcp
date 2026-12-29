@@ -17,7 +17,7 @@ export const sections = {
   storage: ['Storage','storage','',''],
   retention: ['Data retention','clock','',''],
   assistants: ['Agent connections','contacts','',''],
-  provider: ['Voice service','activity','VOICE_PROVIDER GROK_MODE XAI_API_KEY OPENAI_API_KEY','GROK_MODEL OPENAI_REALTIME_MODEL GROK_TOOL_FORMAT XAI_REALTIME_URL MOCK_GROK_URL'],
+  provider: ['Voice service','activity','VOICE_PROVIDER GROK_MODE XAI_API_KEY OPENROUTER_API_KEY OPENAI_API_KEY','GROK_MODEL OPENAI_REALTIME_MODEL GROK_TOOL_FORMAT XAI_REALTIME_URL MOCK_GROK_URL'],
   dashboard: ['Dashboard access','lock','DASHBOARD_DATE_FORMAT DASHBOARD_LAN_ENABLED','DASHBOARD_PORT DASHBOARD_ORIGIN'],
   updates: ['Software updates','refresh','UPDATE_TRACK UPDATE_AUTO_INSTALL UPDATE_MAINTENANCE_WINDOW',''],
   phones: ['Phone server/PBX','link','PBX_TYPE HOST_LAN_IP','ARI_URL ARI_USER ARI_PASSWORD MEDIA_WS_PASSWORD MEDIA_LISTEN_HOST MEDIA_PORT AST_CONTAINER PBX_SSH_HOST PBX_SSH_USER ANDROID_GATEWAY_HOST ANDROID_GATEWAY_BIND ANDROID_GATEWAY_PORT'],
@@ -58,7 +58,7 @@ export const names = {
   DASHBOARD_PASSWORD: 'Dashboard password', DASHBOARD_LAN_ENABLED: 'Allow access on the local network',
   DASHBOARD_PORT: 'Dashboard port', DASHBOARD_ORIGIN: 'Private HTTPS address',
   UPDATE_TRACK: 'Release channel', UPDATE_AUTO_INSTALL: 'Install updates automatically', UPDATE_MAINTENANCE_WINDOW: 'Installation window',
-  OPENAI_API_KEY:'OpenAI API key', OPENAI_REALTIME_MODEL:'OpenAI model', OPENAI_REALTIME_VOICE:'OpenAI voice',
+  OPENROUTER_API_KEY:'OpenRouter API key (local speech)', OPENAI_API_KEY:'OpenAI API key', OPENAI_REALTIME_MODEL:'OpenAI model', OPENAI_REALTIME_VOICE:'OpenAI voice',
   GROK_MODE: 'Connection mode', XAI_API_KEY: 'xAI API key', GROK_MODEL: 'Grok model', GROK_TOOL_FORMAT: 'Tool message format',
   XAI_REALTIME_URL: 'xAI service address', MOCK_GROK_URL: 'Test service address', E2E_ISOLATED: 'Isolated test environment',
   CALL_WEBHOOK_URL: 'Send call events to', CALL_WEBHOOK_SECRET: 'Signing secret', CALL_ENDED_WEBHOOK: 'Send full transcripts after calls',
@@ -147,6 +147,7 @@ export const choices = {
   e164:'International (+ and country code)', pstn:'Local and international prefixes', mock:'Test voice', live:'Live voice',
 };
 export function friendlyError(message) {
+  if (message.includes('OPENROUTER_API_KEY')) return 'Enter the OpenRouter text API key for local speech.';
   if (message.includes('OPENAI_API_KEY')) return 'Enter your OpenAI API key before switching to live voice.';
   if (message.includes('XAI_API_KEY')) return 'Enter your xAI API key before switching to live voice.';
   if (/^Voice language .+ is not permitted/.test(message)) return 'Allow both the answering and calling languages, or change them to match your selection.';

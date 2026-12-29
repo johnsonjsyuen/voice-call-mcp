@@ -59,6 +59,9 @@ const assistant = {name:'Desk',presetId,agentId:'',recipientId:'',inbound:'en',o
   standing:'',operator:'',background:'',owner:'',answering:''};
 const profile = editProfile({action:'saveProfile',collection:'profiles',values:assistant}).library.profiles[0];
 const speech = resolveSpeech(undefined,profile.id)!;
+config.voiceProvider='local';
+assert.throws(()=>resolveSpeech(undefined,profile.id),/without a preset/);
+config.voiceProvider='openai';
 assert.equal(speech.openaiKey,account.key);
 assert.equal(speech.xaiKey,'');
 await voiceProvider(speech).connect(stub,speech);

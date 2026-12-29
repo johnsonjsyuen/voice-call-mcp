@@ -24,7 +24,7 @@ trap cleanup EXIT
 cd "$work"
 unset ENV_FILE OUT_DIR COMPOSE_FILE COMPOSE_ENV_FILES
 mkdir scripts prompts asterisk test
-cp "$root"/bridge/test/{sip-ua,sip-handoff,phone-audio,e2e,inbound-hangup,inbound-delay}.ts test/
+cp "$root"/bridge/test/{sip-ua,sip-handoff,cascade-check,test-data,phone-audio,e2e,inbound-hangup,inbound-delay}.ts test/
 cp "$root"/scripts/{init-env,render-config}.sh scripts/
 cp "$root"/prompts/{base,operator-rules}.md prompts/
 cp -R "$root/asterisk/templates" asterisk/
@@ -32,7 +32,7 @@ cp "$root"/{.env.example,docker-compose.yml} .
 ./scripts/init-env.sh
 perl -pi -e 's/^HOST_LAN_IP=.*/HOST_LAN_IP=127.0.0.2/; s/^E2E_ISOLATED=.*/E2E_ISOLATED=true/; s/^VOICEMAIL_EXTENSION=.*/VOICEMAIL_EXTENSION=3199/' .env
 for setting in VOICEMAIL_EXTENSION=3199 GROK_MODE=mock ENABLE_REAL_WORLD_DIALLING=false ANDROID_GW_ENABLED=false \
-               HT813_GW_ENABLED=false SIPERB_ENABLED=false XAI_API_KEY= OPENAI_API_KEY= CALL_WEBHOOK_URL=; do
+               HT813_GW_ENABLED=false SIPERB_ENABLED=false XAI_API_KEY= OPENAI_API_KEY= OPENROUTER_API_KEY= CALL_WEBHOOK_URL=; do
   grep -Fxq "$setting" .env || { echo "Unsafe test configuration: ${setting%%=*}" >&2; exit 1; }
 done
 ./scripts/render-config.sh
@@ -91,6 +91,8 @@ bridge= mock=
 start_bridge -e SIP_HANDOFF_FIXTURE=true -e VOICE_PROVIDER=openai -e HANDOFF_TARGET=1005 \
   -e HANDOFF_ALLOWED_MODES=warm,cold -e HANDOFF_CONNECT_TONE=false -e INBOUND_ANSWER_DELAY_MS=0
 docker exec "$bridge" node test/sip-handoff.ts
+# Fresh Node process with fake ARI, local speech and intercepted text requests.
+docker exec "$bridge" env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/tmp node test/cascade-check.ts
 channels=$(docker exec "$pbx" asterisk -rx 'core show channels count')
 echo "$channels"
 grep -q '^0 active channels' <<< "$channels"

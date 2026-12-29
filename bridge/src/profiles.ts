@@ -7,7 +7,7 @@ import { config } from './config.ts';
 import { database, transaction } from './store.ts';
 import { languageCode, languagePolicy } from './languages.ts';
 import { readGreetings } from './greetings.ts';
-import { isVoiceProvider, openaiEndpoint, validateOpenAI } from './voice-catalog.ts';
+import { isLocal, isVoiceProvider, openaiEndpoint, validateOpenAI } from './voice-catalog.ts';
 import type { PhoneSystem } from './phone-system.ts';
 
 const id = z.string().regex(/^v-[a-f0-9]{16}$/);
@@ -98,6 +98,7 @@ export function saveProfile(input:Edit, systems:PhoneSystem[], assigned:string[]
     };
     if (collection==='accounts') {
       const a = account.parse(values);
+      if (isLocal(a.adapter)) throw new Error('Choose local speech on the shared voice service.');
       unique(a.name);
       if (prior && prior.adapter!==a.adapter && db.prepare('SELECT 1 FROM voice_presets WHERE provider_id=?').get(key))
         throw new Error('Move the presets before changing this account’s service.');
@@ -167,6 +168,7 @@ export function resolveSpeech(line?:string,override?:string) {
   const p = library.profiles.find(a=>a.id===selected.id)!;
   const preset = library.presets.find(v=>v.id===p.presetId);
   const account = library.accounts.find(a=>a.id===preset?.providerId);
+  if ((isLocal(config.voiceProvider) && p.presetId) || isLocal(account?.adapter)) throw new Error('Local speech requires the shared voice without a preset.');
   if (preset && account?.adapter==='openai') validateOpenAI(preset.model,preset.voice);
   let secret = '';
   if (account?.mode==='live') {
@@ -183,8 +185,9 @@ export function resolveSpeech(line?:string,override?:string) {
     model:preset?.model ?? config.model,voice:preset?.voice ?? config.voice,languageHint:preset?.hint ?? config.languageHint,
     bargeInCancel:preset?.interrupt ?? config.bargeInCancel,outboundGreetWaitMs:preset ? preset.delay*1000 : config.outboundGreetWaitMs,
     costPerMinute:account?.minute ?? config.costPerMinute,costPerTextItem:account?.item ?? config.costPerTextItem,
-    xaiKey:account ? (account.adapter==='xai' ? secret : '') : config.xaiKey,
-    openaiKey:account ? (account.adapter==='openai' ? secret : '') : config.openaiKey,
+    routerKey:!account && config.voiceProvider==='local' ? config.routerKey : '',
+    xaiKey:isLocal(config.voiceProvider) ? '' : account ? (account.adapter==='xai' ? secret : '') : config.xaiKey,
+    openaiKey:isLocal(config.voiceProvider) ? '' : account ? (account.adapter==='openai' ? secret : '') : config.openaiKey,
     // A new account's credential must never follow a legacy endpoint override.
     liveUrl:account ? (account.adapter==='openai' ? openaiEndpoint : 'wss://api.x.ai/v1/realtime') : config.liveUrl,mockUrl:config.mockUrl,
   };

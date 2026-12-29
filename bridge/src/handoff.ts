@@ -37,7 +37,7 @@ export class Handoffs {
   checkHandoff(rt: Runtime, p: { mode?: HandoffMode; by?: 'agent' | 'operator'; humanAnswer?: boolean } = {}): Exclude<HandoffMode, 'off'> {
     if (maintenanceLocked()) throw new Error('Bridge is paused for an update.');
     if (!transfersEnabled()) throw new Error('Transfers are disabled by HANDOFF_ALLOWED_MODES.');
-    if (rt.script || (rt.rec.decision?.provider==='openai' && !p.humanAnswer && (!rt.disclosed || rt.greetingChoices || rt.rec.endReason)))
+    if (rt.script || ((rt.rec.decision?.provider ?? config.voiceProvider)!=='xai' && !p.humanAnswer && (!rt.disclosed || rt.greetingChoices || rt.rec.endReason)))
       throw new Error('Wait for the opening and scripted speech to finish.');
     if (rt.outboundAnswer?.active && !p.humanAnswer) throw new Error('The outbound answer is still being handled.');
     const m = p.mode ?? rt.rec.handoffMode ?? 'off';
@@ -95,7 +95,7 @@ export class Handoffs {
         rt.handoff || rt.rec.handoff || rt.rec.calleeIsOwner || rt.rec.remoteParty === config.handoffTarget) {
       throw new Error('Live listening is unavailable for this call.');
     }
-    if (rt.script || (rt.rec.decision?.provider==='openai' && !rt.disclosed)) throw new Error('Wait for scripted speech to finish.');
+    if (rt.script || ((rt.rec.decision?.provider ?? config.voiceProvider)!=='xai' && !rt.disclosed)) throw new Error('Wait for scripted speech to finish.');
     if (rt.listenerRequested) throw new Error('A live-listening invitation was already sent for this call.');
     rt.listenerRequested = true;
     const h: NonNullable<Runtime['handoff']> = { ownerChannelId: `listen-${rt.rec.id}`, listener: 'ringing' };

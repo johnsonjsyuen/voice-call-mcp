@@ -304,7 +304,7 @@ export function settingsForm(settings, section, search = '') {
     ${section==='provider' && settings.fields.some(f=>f.deployment && ['GROK_MODE','XAI_API_KEY'].includes(f.key)) ?
       html`<div class="line"><span>Saved voice changes</span>${button('Use for new calls','saveVoice')}</div>`:''}
     ${managed && section==='clients' ? html`<div class="line wrap"><strong>MCP endpoint</strong><span class="endpoint">${settings.mcpUrl}</span></div>` : ''}
-    ${section==='provider' ? html`<p class="notice">OpenAI uses token billing. For scripted disclosures, saved greetings, verbatim speech and voicemail, configure local Kokoro or use xAI.</p>` : ''}
+    ${section==='provider' ? html`<p class="notice">Local speech requires host companions and a shared voice without an account preset. Caller transcripts and instructions go to the selected text provider. Pi is speech-only and uses a separate subscription login. OpenAI uses token billing. For scripted disclosures, saved greetings, verbatim speech and voicemail, configure local Kokoro or use xAI.</p>` : ''}
     ${render(main)}
     ${advanced ? html`<details class="advanced" ${advancedOpen ? 'open' : ''}><summary>Advanced</summary>${render(advanced)}</details>` : ''}
     <div class="savebar"><span class="error" role="alert"></span><button class="primary" disabled>Save changes</button></div>

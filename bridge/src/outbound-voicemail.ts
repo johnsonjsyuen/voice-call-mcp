@@ -234,7 +234,7 @@ export class OutboundAnswer {
     const text = this.rt.rec.language?.startsWith('en')
         ? `Hello, this is an automated assistant calling for ${message.name}. ${message.reason}. Please call back at plus ${digits}. Thank you.`
         : `${message.name}. ${message.reason}. + ${digits}.`;
-    if (account.voiceProvider==='openai') {
+    if (this.rt.rec.decision?.provider?.startsWith('local') || account.voiceProvider!=='xai') {
       const line = [account.disclosureGreeting && account.disclosure,text].filter(Boolean).join(' ');
       try {
         const played = await playScript(this.rt,line,true,()=>{

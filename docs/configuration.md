@@ -60,7 +60,9 @@ It publishes MCP on host loopback using `MCP_LISTEN_PORT`, with the container li
 | `XAI_REALTIME_URL` | `wss://api.x.ai/v1/realtime` | |
 | `MOCK_GROK_URL` | `ws://127.0.0.1:8091/v1/realtime` | The mock-grok container (`--profile mock`) |
 | `GROK_MODEL` | `grok-voice-latest` | |
-| `VOICE_PROVIDER` | `xai` | `xai` or `openai` |
+| `VOICE_PROVIDER` | `xai` | `xai`, `openai`, or [local speech](local-speech.md) with `local` or `local-pi` |
+| `OPENROUTER_API_KEY` | | Dedicated text API credential for `local` only |
+| `COHERE_PORT` / `KOKORO_PORT` | | Host-only loopback companion ports, required for both local modes |
 | `OPENAI_API_KEY` | | Required for live OpenAI. Keep this project key private |
 | `OPENAI_REALTIME_MODEL` | `gpt-realtime-2.1-mini` | OpenAI Realtime model ID |
 | `OPENAI_REALTIME_VOICE` | `marin` | Built-in OpenAI voice |

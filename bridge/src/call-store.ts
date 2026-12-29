@@ -42,9 +42,9 @@ export class CallStore {
       rt.rec.aiSeconds = (rt.grok?.seconds() ?? 0) + (rt.outboundAnswer?.seconds() ?? 0);
       rt.rec.textItems = (rt.grok?.textItems ?? 0) + (rt.outboundAnswer?.textItems() ?? 0);
     }
-    const openai = (rt.speech ?? config).voiceProvider==='openai';
-    rt.rec.estimatedCostUsd = openai ? null : (rt.rec.aiSeconds / 60) * rates.minute + rt.rec.textItems * rates.item;
-    this.persist(rt.rec,rt.ended,openai ? undefined : rates);
+    const tokenBilled = (rt.rec.decision?.provider ?? (rt.speech ?? config).voiceProvider)!=='xai';
+    rt.rec.estimatedCostUsd = tokenBilled ? null : (rt.rec.aiSeconds / 60) * rates.minute + rt.rec.textItems * rates.item;
+    this.persist(rt.rec,rt.ended,tokenBilled ? undefined : rates);
     if (rt.lastStatus !== rt.rec.status) {
       rt.lastStatus = rt.rec.status;
       this.emitEvent({ type: TERMINAL.includes(rt.rec.status) ? 'call_ended' : 'status', call_id: rt.rec.id, status: rt.rec.status, end_reason: rt.rec.endReason });

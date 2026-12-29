@@ -5,7 +5,7 @@ const titles = {accounts:'Voice providers',presets:'Voice presets'};
 const singular = {accounts:'account',presets:'preset'};
 const glyphs = {accounts:'link',presets:'activity'};
 const get = (settings,key) => settings.fields.find(f=>f.key===key)?.value;
-const defaultVoice = settings => get(settings,get(settings,'VOICE_PROVIDER')==='openai'?'OPENAI_REALTIME_VOICE':'GROK_VOICE');
+const defaultVoice = settings => get(settings,'VOICE_PROVIDER')?.startsWith('local')?'kokoro':get(settings,get(settings,'VOICE_PROVIDER')==='openai'?'OPENAI_REALTIME_VOICE':'GROK_VOICE');
 const byId = (rows,id) => rows.find(r=>r.id===id);
 const choices = rows => rows.map(r=>[r.id,r.name]);
 const lang = new Intl.DisplayNames('en',{type:'language'});
@@ -59,7 +59,7 @@ export function libraryPanel(settings,collection) {
 
 function accountFields(settings,r) {
   return html`${input('Account name','name',r.name,'text',true)}
-    ${select('Service','adapter',choices(settings.voiceProviders),r.adapter)}
+    ${select('Service','adapter',choices(settings.voiceProviders.filter(v=>!v.id.startsWith('local'))),r.adapter)}
     ${select('Connection','mode',[['mock','Test'],['live','Live']],r.mode)}
     <label>API key<input type="password" name="key" autocomplete="new-password" placeholder="${r.hasKey?'Saved · type to replace':'Required for live calls'}"></label>
     <details><summary>xAI cost estimates only</summary><div class="fields">

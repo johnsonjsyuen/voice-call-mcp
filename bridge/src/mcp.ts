@@ -3,7 +3,7 @@ import http from 'node:http';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
-import { config, log, maxTimerSeconds, outboundHandoffDefault, realWorldEnabled, transfersEnabled } from './config.ts';
+import { config, hasVoiceKey, log, maxTimerSeconds, outboundHandoffDefault, realWorldEnabled, transfersEnabled } from './config.ts';
 import type { CallManager } from './calls.ts';
 import { callbackSchema, listCallbacks } from './callbacks.ts';
 import { MENU_LABEL } from './answer-detector.ts';
@@ -53,7 +53,7 @@ function buildServer(calls: CallManager, ari: Ari, disconnected: AbortSignal, al
 
   if (allowed('calls:place')) s.registerTool('make_call', {
     title: 'Place a phone call with the configured voice agent',
-    description: `Dial a destination and let the configured voice agent hold the conversation. ONLY local test extensions in the allowlist (${config.allowedExtensions.join(', ')}) can be called; real-world numbers are ${realWorldEnabled() ? `ENABLED subject to gateway country rules: pass the number in full E.164 with a leading + (e.g. +14155550123), still only with confirm=true; malformed and premium-rate numbers are refused` : 'disabled'}. Get explicit user approval for this specific call first, then pass confirm=true. Returns a call_id. Then loop wait_for_question(call_id, since_seq) to receive the agent's questions within ~100 ms and answer_question immediately.`,
+    description: `Dial a destination and let the configured voice agent hold the conversation. Local speech sends caller transcripts and instructions to the selected text provider. ONLY local test extensions in the allowlist (${config.allowedExtensions.join(', ')}) can be called; real-world numbers are ${realWorldEnabled() ? `ENABLED subject to gateway country rules: pass the number in full E.164 with a leading + (e.g. +14155550123), still only with confirm=true; malformed and premium-rate numbers are refused` : 'disabled'}. Get explicit user approval for this specific call first, then pass confirm=true. Returns a call_id. Then loop wait_for_question(call_id, since_seq) to receive the agent's questions within ~100 ms and answer_question immediately.`,
     inputSchema: {
       destination: z.string().describe('Local extension ("1001") or, real-world numbers in full E.164 with a leading +, e.g. "+14155550123"'),
       objective: z.string().describe('What the call should achieve'),
@@ -72,7 +72,7 @@ function buildServer(calls: CallManager, ari: Ari, disconnected: AbortSignal, al
         name: z.string().trim().min(1).max(64),
         reason: z.string().trim().min(1).max(180),
         callback_number: z.string().optional(),
-      }).optional().describe('Requires xAI or local Kokoro for OpenAI. Opt in to leaving an approved name and brief reason after a confirmed recording cue. Enable a callback task. Omit callback_number to use the selected line’s number.'),
+      }).optional().describe('Requires xAI or local Kokoro. Opt in to leaving an approved name and brief reason after a confirmed recording cue. Enable a callback task. Omit callback_number to use the selected line’s number.'),
       handoff: z.enum(['off', ...config.handoffAllowedModes]).optional().describe(transfersEnabled()
         ? `How the voice agent may put the call through to ${config.ownerName} (extension ${config.handoffTarget}). Default "${outboundHandoffDefault()}". "off" disables handoff for the voice agent. ${allowedHandoffs} If the owner doesn't answer, the agent takes a message.`
         : 'Transfers are disabled. Omit this argument or use "off".'),
@@ -180,7 +180,7 @@ function buildServer(calls: CallManager, ari: Ari, disconnected: AbortSignal, al
 
   if (allowed('calls:control')) s.registerTool('say', {
     title: 'Make the voice agent say exact words',
-    description: `Requires xAI or local Kokoro for OpenAI. Make the voice agent speak exactly the given text on an answered call, word for word (text-to-speech of the literal string, no model rewrite). Use when wording matters (a number, a name, a confirmation, a correction); for steering her behaviour use update_call_context instead. By default she finishes what she is saying first; interrupt=true cuts her off at once. The line is recorded in the transcript as an operator entry. Not available while a handoff to ${config.ownerName} is in progress.`,
+    description: `Requires xAI or local Kokoro. Make the voice agent speak exactly the given text on an answered call, word for word (text-to-speech of the literal string, no model rewrite). Use when wording matters (a number, a name, a confirmation, a correction); for steering her behaviour use update_call_context instead. By default she finishes what she is saying first; interrupt=true cuts her off at once. The line is recorded in the transcript as an operator entry. Not available while a handoff to ${config.ownerName} is in progress.`,
     inputSchema: {
       call_id: z.string(),
       text: z.string().describe('Exact words to speak, max 1000 characters'),
@@ -284,7 +284,7 @@ function buildServer(calls: CallManager, ari: Ari, disconnected: AbortSignal, al
         && config.mockUrl === 'ws://127.0.0.1:8091/v1/realtime'
         && !config.system && !config.callWebhookUrl && !config.androidGwEnabled && !config.realWorldDialling
         && config.handoffDefaultMode === 'off' && config.handoffInboundMode === 'off',
-      ari_connected: ari.connected, voice_mode: config.mode, model: config.model, voice_provider: config.voiceProvider, live_key_present: !!(config.voiceProvider==='openai' ? config.openaiKey : config.xaiKey), agent_name: config.agentName, disclosure_greeting: config.disclosureGreeting,
+      ari_connected: ari.connected, voice_mode: config.mode, model: config.model, voice_provider: config.voiceProvider, live_key_present: hasVoiceKey(), agent_name: config.agentName, disclosure_greeting: config.disclosureGreeting,
       allowed_extensions: config.allowedExtensions, real_world_dialling: realWorldEnabled(), real_world_gate: 'make_call confirm=true; E.164 only; premium ranges and gateway country rules enforced', extension_1001_state: ext1001,
       extensions: config.system?.extensions.map(e=>({ number:e.number, name:e.name })),
       maintenance_locked: maintenanceLocked(),

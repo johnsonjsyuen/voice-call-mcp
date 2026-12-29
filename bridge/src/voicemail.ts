@@ -42,7 +42,7 @@ export function startVoicemail(rt: Runtime, ari: Ari, records: CallStore, hangup
     }
     listen();
   };
-  if (voice.voiceProvider==='openai') {
+  if (voice.voiceProvider!=='xai') {
     grok.on('event',ev=>{
       if (rt.voicemailListening && ev.type==='conversation.item.input_audio_transcription.completed' && ev.transcript?.trim())
         records.addTranscript(rt,'caller',ev.transcript.trim());
