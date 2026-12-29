@@ -299,7 +299,7 @@ export class Handoffs {
 
   async connectOwner(rt: Runtime): Promise<void> {
     const h = rt.handoff, info = rt.rec.handoff;
-    if (!h || !info || rt.ended || h.connecting || (info.state !== 'briefing' && info.state !== 'ringing')) return;
+    if (!h || !info || rt.ended || rt.ending || rt.rec.endReason || h.connecting || (info.state !== 'briefing' && info.state !== 'ringing')) return;
     h.connecting = true;
     if (h.timer) clearTimeout(h.timer);
     // Never reconnect a caller to a bridge with audible private audio,
@@ -307,7 +307,7 @@ export class Handoffs {
     rt.muted = true;
     rt.media?.flush();
     if (rt.responseActive) rt.grok?.send({ type: 'response.cancel' });
-    const stale = () => rt.ended || h.ownerGone || rt.handoff !== h;
+    const stale = () => rt.ended || rt.ending || !!rt.rec.endReason || h.ownerGone || rt.handoff !== h;
     try {
       if (!rt.mediaChannelId) throw new Error('Missing media channel');
       await this.host.ari.mute(rt.mediaChannelId, 'in');

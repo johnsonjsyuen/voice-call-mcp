@@ -198,7 +198,8 @@ try {
     await until(()=>calls.get(id)!.transcript.some(t=>t.text==='Synthetic message'),'message');
   });
   config.voicemailMode='off';
-  for (const mode of ['warm','cold']) {
+  for (const outcome of ['warm','cold','disconnect','no-answer']) {
+    const mode = outcome === 'cold' ? 'cold' : 'warm';
     await scenario(false,{handoff_on_human:mode,menu_choices:['English']},async ({ari,media,send,calls,id})=>{
       send(transcript('For English, press one. For Spanish, press two.'));
       await until(()=>ari.digits[0]==='1','menu');
@@ -209,6 +210,16 @@ try {
       media.ack();
       await until(()=>ari.originated.length===2,'human handoff');
       const previous=sessions.length;
+      if (outcome==='no-answer') {
+        ari.emit('event',{type:'ChannelDestroyed',cause:19,channel:{id:ari.originated[1]}});
+        await until(()=>!!sessions[previous]?.sent.some(e=>e.type==='response.create'),'resume after no answer');
+        assert.equal(calls.get(id)?.handoff?.state,'failed');
+        assert.equal(calls.get(id)?.handoff?.failedReason,'no_answer');
+        assert(sessions[previous].sent[0].session.tools.some((t:any)=>t.name==='take_message'));
+        assert.equal(ari.originated.length,2);
+        assert.equal(lines.length,1);
+        return;
+      }
       ari.emit('event',{type:'StasisStart',args:['handoff',id],channel:{id:ari.originated[1]}});
       if (mode==='warm') {
         await until(()=>!!sessions[previous]?.sent.some(e=>e.type==='response.create'),'owner brief');
@@ -219,9 +230,22 @@ try {
         media.ack('stale');
         await wait(450);
         assert.equal(calls.get(id)?.handoff?.state,'briefing');
+        if (outcome==='disconnect') {
+          socket.close();
+          await until(()=>ari.hung.includes('out-'+id),'provider disconnect');
+          // ChannelDestroyed can lag behind the hangup request.
+          media.ack('brief');
+          media.ack('brief');
+          await wait(550);
+          assert.equal(calls.get(id)?.endReason,'ai_disconnected');
+          assert.equal(calls.get(id)?.handoff?.connectedAt,undefined);
+          return;
+        }
+        media.ack('brief');
         media.ack('brief');
       }
       await until(()=>calls.get(id)?.handoff?.state==='connected','owner connected');
+      assert.equal(calls.get(id)?.transcript.filter(t=>t.text.includes('left the call')).length,1);
     });
   }
   await scenario(false,{outbound_voicemail:{name:'Desk',reason:'Test',callback_number:'+447700900004'},

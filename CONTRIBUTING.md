@@ -48,7 +48,12 @@ npm test                 # offline checks: callers, privacy rules, screening, we
 
 To run the same Docker and SIP tests as CI on Linux, start from the repository root with Docker Compose v2,
 `jq`, Perl and OpenSSL installed. The script creates a temporary Asterisk instance, mock voice service and
-test phone on an isolated loopback network. It uses the production image and removes the test stack on exit.
+test phones on an isolated loopback network. It uses the production image and removes the test stack on exit.
+Run as a non-root Docker user. After the Grok checks a fresh bridge runs four mock OpenAI scenarios with
+synthetic phones 1003 and 1005. The checks cover menu selection, warm and cold human-answer transfers,
+inbound operator transfer and owner disconnect during briefing. Distinct PCMU tones measure private audio
+isolation and two-way speech after assistant detach. Each scenario requires zero channels after hang-up.
+Only run the SIP handoff test via this script. Never register its owner phone on a personal PBX.
 
 ```bash
 docker build --pull --tag voice-call-mcp:ci ./bridge
