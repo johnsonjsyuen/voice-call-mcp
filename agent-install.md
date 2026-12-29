@@ -164,17 +164,23 @@ enable external dialling. Before leaving mock mode, review provider costs and co
   environment-managed source install, set `VOICE_PROVIDER=openai` and `GROK_MODE=live`; the
   user enters `OPENAI_API_KEY` privately. Recreate the bridge to load the new environment.
   Dashboard-managed settings and selected saved voice presets can override shared settings.
-- **Grok Voice:** Choose xAI and enter an xAI API key privately. For a source installation,
-  `./scripts/set-xai-key.sh` is an xAI-only helper that immediately enables live mode. Use it
-  only if Grok is the requested provider.
+- **Grok Voice:** Choose xAI and enter an xAI API key privately. Use `./scripts/set-xai-key.sh`
+  only on stock Linux Compose with environment-managed settings and effective `VOICE_PROVIDER=xai`.
+  It sets the key and live mode and force-recreates the bridge using plain Compose; it does not
+  select xAI. With dashboard-managed settings, use the dashboard. With a custom or Desktop Compose
+  deployment, retain its existing files, options and provider configuration when recreating the bridge.
 
 For **OpenAI scripted disclosure, saved greetings, operator `say` or voicemail**, follow the
 [local Kokoro setup](docs/configuration.md#local-scripted-speech-for-openai) first. Start it in the
 same loopback namespace as the bridge, set `KOKORO_PORT`, and recreate the bridge. To test a scripted
-disclosure, explicitly turn `DISCLOSURE_GREETING=on`; setting the port does not enable disclosure.
-The bridge does not install Kokoro or fall back to cloud TTS. Keep the companion private.
+disclosure, enable **Announce AI and transcription** on the selected saved assistant. If the call
+does not use a saved assistant, set `DISCLOSURE_GREETING=on` in the effective shared settings.
+Setting the port does not enable disclosure. The bridge does not install Kokoro or fall back to
+cloud TTS. Keep the companion private.
 
-Check the provider and mode under **Voice providers** or with MCP `get_system_status`.
+Check the shared provider and mode under **Voice providers** or with MCP `get_system_status`.
+For an assistant using a saved voice preset, also check that preset's account and effective mode;
+the MCP status reports the shared configuration, not the preset.
 On a source install, stop the mock service with `docker compose --profile mock stop mock-grok`
 once Live is active and no mock tests use it.
 
