@@ -162,6 +162,7 @@ export interface Runtime {
   expectedCallback?: boolean;
   callbackPack?: CallbackPack;
   callbackProgress?: string;
+  script?: import('./scripted.ts').Script;
   responseActive: boolean;
   wantResponse: boolean;
   responseQueued: boolean;

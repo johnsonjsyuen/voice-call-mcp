@@ -99,11 +99,49 @@ Grok tool nesting and explicit barge-in cancellation settings only apply to xAI.
 Check Platform usage for model and transcription charges. OpenAI voice estimates
 are unavailable (`estimated_cost_usd` is null). Carrier estimates remain separate.
 
-Use xAI for scripted disclosure, saved greetings, verbatim `say`, inbound or outbound
-voicemail, and `handoff_on_human` with its menu options. The OpenAI adapter rejects
-incompatible calls before dialling or answering and refuses `say` during a call.
-It never substitutes a generated approximation for a script. Keep a suitable AI
-disclosure in place and use xAI when a scripted introduction is required.
+OpenAI supports `handoff_on_human` and `menu_choices` through the existing answer
+detector and Asterisk keypad controls. The classifier's audio is never played.
+When disclosure is enabled it plays after a likely human answers, before the
+owner's phone rings. A warm transfer keeps the brief private.
+
+#### Local scripted speech for OpenAI
+
+For disclosure, saved greetings, operator `say` and voicemail, use the optional
+Kokoro companion below. It receives only the text of each line, on loopback.
+The bridge converts its output to 8 kHz PCMU and sends it through Asterisk.
+There is no cloud speech fallback. xAI keeps its native scripted playback.
+
+1. On a trusted host, create a separate Python environment with `kokoro-onnx`,
+   `numpy` and `scipy`. Obtain compatible local model and voice files using the
+   [Kokoro ONNX project instructions](https://github.com/thewh1teagle/kokoro-onnx).
+   Review their licenses. The bridge installs and downloads nothing.
+2. From the repository root, start the companion in that environment.
+
+   ```sh
+   python scripts/kokoro-render.py /path/to/kokoro-v1.0.onnx /path/to/voices-v1.0.bin --port 8894 --voice af_sarah --language en-us
+   ```
+
+3. Add `KOKORO_PORT=8894` to the bridge environment and recreate the bridge.
+   Use the same network namespace as the renderer, for example Linux host
+   networking. The endpoint is fixed to `127.0.0.1`. Separate VM or container
+   loopbacks cannot reach each other. Keep this unauthenticated service private
+   and use a port under your control. Remove the variable to disable it.
+4. Verify wording, pronunciation, speed and language in a disposable setup
+   before use. The script goes directly to TTS. The selected local voice and
+   language apply to all scripts and can differ from the conversational voice.
+   Asterisk confirms delivery to its media core, not what a person heard.
+   `node test/scripted-check.ts` in `bridge/` exercises the integration using
+   synthetic audio without a model, external service or phone.
+
+Without a configured port the bridge refuses calls that require local scripts
+before dialling or answering and refuses `say`. Once configured, rendering occurs
+during the call. The bridge allows ten seconds for rendering and up to 120
+seconds of audio, subject to shorter call and voicemail limits. A failed or
+unacknowledged disclosure ends the call. An inbound voicemail greeting must
+finish before the beep. Outbound voicemail still requires a current callback
+task, a confirmed recording cue and quiet audio. A slow render can miss the
+three-second cue window, in which case the message is skipped. Keep scripts short.
+An interrupted line or missing playback acknowledgement never counts as success.
 
 ### Identity and prompts
 
@@ -221,7 +259,7 @@ and [install and reload the updated dialplan](asterisk.md) before enabling this 
 phone for up to the configured time. If you pick up, you talk directly to the caller. Busy, unreachable
 and unanswered calls go to voicemail. A caller who hangs up while ringing leaves no message.
 
-Live mode uses Grok Voice to read the greeting and transcribe the caller. Voicemail has no conversational
+Live mode uses Grok Voice or local Kokoro for the greeting and the selected realtime provider for transcription. Voicemail has no conversational
 tools or access to your standing instructions. The host saves caller details and a transcript without
 an audio file. See [Call Operator delivery](mcp.md#voicemail).
 

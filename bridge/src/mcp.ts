@@ -72,12 +72,12 @@ function buildServer(calls: CallManager, ari: Ari, disconnected: AbortSignal, al
         name: z.string().trim().min(1).max(64),
         reason: z.string().trim().min(1).max(180),
         callback_number: z.string().optional(),
-      }).optional().describe('Requires an xAI voice profile. Opt in to leaving an approved name and brief reason after a confirmed recording cue. Enable a callback task. Omit callback_number to use the selected line’s number.'),
+      }).optional().describe('Requires xAI or local Kokoro for OpenAI. Opt in to leaving an approved name and brief reason after a confirmed recording cue. Enable a callback task. Omit callback_number to use the selected line’s number.'),
       handoff: z.enum(['off', ...config.handoffAllowedModes]).optional().describe(transfersEnabled()
         ? `How the voice agent may put the call through to ${config.ownerName} (extension ${config.handoffTarget}). Default "${outboundHandoffDefault()}". "off" disables handoff for the voice agent. ${allowedHandoffs} If the owner doesn't answer, the agent takes a message.`
         : 'Transfers are disabled. Omit this argument or use "off".'),
       handoff_on_human: (humanHandoffs.length ? z.enum(humanHandoffs) : z.never()).optional()
-        .describe('Requires an xAI voice profile. Ring the owner once only after a likely person answers. Use warm for a private brief or cold to connect directly.'),
+        .describe('Ring the owner once only after a likely person answers. Use warm for a private brief or cold to connect directly.'),
       menu_choices: z.array(z.string().trim().regex(MENU_LABEL)).min(1).max(3).optional()
         .describe('With handoff_on_human, navigate announced department or language labels in order, e.g. ["English", "reservations"]. Never use for payments, confirmations or account credentials.'),
       confirm: z.boolean().describe('Must be true, and only after the user approved this call'),
@@ -180,7 +180,7 @@ function buildServer(calls: CallManager, ari: Ari, disconnected: AbortSignal, al
 
   if (allowed('calls:control')) s.registerTool('say', {
     title: 'Make the voice agent say exact words',
-    description: `Requires an xAI voice profile. Make the voice agent speak exactly the given text on an answered call, word for word (text-to-speech of the literal string, no model rewrite). Use when wording matters (a number, a name, a confirmation, a correction); for steering her behaviour use update_call_context instead. By default she finishes what she is saying first; interrupt=true cuts her off at once. The line is recorded in the transcript as an operator entry. Not available while a handoff to ${config.ownerName} is in progress.`,
+    description: `Requires xAI or local Kokoro for OpenAI. Make the voice agent speak exactly the given text on an answered call, word for word (text-to-speech of the literal string, no model rewrite). Use when wording matters (a number, a name, a confirmation, a correction); for steering her behaviour use update_call_context instead. By default she finishes what she is saying first; interrupt=true cuts her off at once. The line is recorded in the transcript as an operator entry. Not available while a handoff to ${config.ownerName} is in progress.`,
     inputSchema: {
       call_id: z.string(),
       text: z.string().describe('Exact words to speak, max 1000 characters'),

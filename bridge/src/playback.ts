@@ -47,14 +47,17 @@ export function endPlaybackSegment(rt: Runtime): void {
 }
 
 export function onPlaybackDone(rt: Runtime, correlationId?: string): void {
+  if (rt.script && (correlationId!==rt.script.id || rt.play.itemId!==rt.script.id || rt.play.buffering)) return;
   if (correlationId && rt.play.itemId && correlationId !== rt.play.itemId) return;
   if (rt.play.buffering) return;
+  rt.script?.acknowledge();
   rt.protectedSpeech = false;
   rt.play.playing = false;
   const w = rt.drainWaiters; rt.drainWaiters = []; w.forEach((f) => f());
 }
 
 export function waitForPlayback(rt: Runtime, timeoutMs = 20000): Promise<void> {
+  if (rt.script) return rt.script.done.then(()=>{});
   if (!rt.play.playing) return Promise.resolve();
   return new Promise((resolve) => {
     const t = setTimeout(() => { rt.play.playing = false; resolve(); }, timeoutMs);
@@ -64,6 +67,11 @@ export function waitForPlayback(rt: Runtime, timeoutMs = 20000): Promise<void> {
 
 /** Stop what the agent is saying right now: flush queued audio and tell Grok how much was actually heard. Returns ms played. */
 export function cutPlayback(rt: Runtime): number | undefined {
+  if (rt.script) {
+    if (!rt.script.interruptible) return;
+    rt.script.controller.abort('interrupted');
+    return 0; // A local item has no Realtime conversation ID to truncate.
+  }
   const p = rt.play;
   if (!p.playing || !p.itemId || !rt.media) return undefined;
   const playedMs = Math.max(0, Math.min(p.sentBytes / 8, Date.now() - (p.startedAt ?? Date.now())));

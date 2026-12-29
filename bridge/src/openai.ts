@@ -36,7 +36,7 @@ export class OpenAISession extends GrokSession {
         input:{
           format:audio.input.format,
           transcription:{model:'gpt-transcribe',language:/^[a-z]{2}$/.test(hint) ? hint : undefined},
-          turn_detection:{type:'server_vad',create_response:true,interrupt_response:true},
+          turn_detection:{type:'server_vad',create_response:!event.session.listenOnly,interrupt_response:!event.session.listenOnly},
         },
         output:{format:audio.output.format,voice:this.ready ? undefined : voice},
       },

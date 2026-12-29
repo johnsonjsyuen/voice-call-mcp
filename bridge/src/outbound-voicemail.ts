@@ -3,6 +3,7 @@ import type { Runtime } from './call-types.ts';
 import { config, parseCallbackNumber } from './config.ts';
 import type { GatewayId } from './gateways.ts';
 import { voiceProvider, type VoiceSession } from './voice-provider.ts';
+import { playScript } from './scripted.ts';
 import * as playback from './playback.ts';
 
 export interface OutboundVoicemailInput {
@@ -229,6 +230,26 @@ export class OutboundAnswer {
       this.finish(this.phase === 'speaking' ? 'attempted' : 'skipped', 'playback_timeout');
     }, PLAY_MS);
     const account = this.rt.speech ?? config;
+    const digits = Array.from(number.slice(1)).join(' ');
+    const text = this.rt.rec.language?.startsWith('en')
+        ? `Hello, this is an automated assistant calling for ${message.name}. ${message.reason}. Please call back at plus ${digits}. Thank you.`
+        : `${message.name}. ${message.reason}. + ${digits}.`;
+    if (account.voiceProvider==='openai') {
+      const line = [account.disclosureGreeting && account.disclosure,text].filter(Boolean).join(' ');
+      try {
+        const played = await playScript(this.rt,line,true,()=>{
+          if (!this.detector.recordingReady || !this.callbackEnabled() || this.phase!=='preparing') return false;
+          this.phase = 'speaking';
+          this.rt.rec.outboundVoicemail = {state:'attempted'};
+          this.host.save();
+          return true;
+        });
+        if (played) this.finish('played');
+      } catch {
+        this.finish(this.rt.rec.outboundVoicemail?.state==='attempted' ? 'attempted' : 'skipped','voice_error');
+      }
+      return;
+    }
     const provider = voiceProvider(account);
     const voice = provider.create(this.rt.rec.id);
     this.speaker = voice;
@@ -242,10 +263,6 @@ export class OutboundAnswer {
       if (!this.detector.recordingReady) { this.finish('skipped', 'no_recording_cue'); return; }
       if (!this.callbackEnabled()) { this.finish('skipped', 'callback_task_required'); return; }
       voice.send({ type: 'session.update', session: { ...voiceConfig(account), tools: [], instructions: 'Speak only the exact supplied text.' } });
-      const digits = Array.from(number.slice(1)).join(' ');
-      const text = this.rt.rec.language?.startsWith('en')
-        ? `Hello, this is an automated assistant calling for ${message.name}. ${message.reason}. Please call back at plus ${digits}. Thank you.`
-        : `${message.name}. ${message.reason}. + ${digits}.`;
       this.phase = 'speaking';
       this.rt.rec.outboundVoicemail = { state: 'attempted' };
       this.host.save();
@@ -292,7 +309,8 @@ export class OutboundAnswer {
   private finish(state: OutboundVoicemailResult['state'], reason?: OutboundVoicemailResult['reason']): void {
     if (this.phase === 'human' || this.phase === 'ended' || this.rt.ended) return;
     this.phase = 'ended';
-    if (state === 'attempted') playback.cutPlayback(this.rt);
+    if (this.rt.script) this.rt.script.controller.abort('ended');
+    else if (state === 'attempted') playback.cutPlayback(this.rt);
     this.rt.rec.outboundVoicemail = { state, ...(reason && { reason }) };
     this.rt.rec.summary = state === 'played' ? 'Voicemail playback completed. Delivery could not be verified.'
       : state === 'attempted' ? 'Voicemail playback was attempted.' : 'No outbound voicemail was played.';

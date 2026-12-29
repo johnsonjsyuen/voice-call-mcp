@@ -5,7 +5,7 @@ minor versions may include breaking changes.
 
 ## Unreleased
 
-- Add opt-in OpenAI Realtime voice accounts for conversational calls. xAI remains the default and is required for verbatim playback and voicemail.
+- Add opt-in OpenAI Realtime voice accounts for conversational calls. xAI remains the default. OpenAI supports human-answer handoff and menu navigation, plus scripted disclosure, greetings, operator speech and voicemail with an optional local Kokoro renderer.
 
 ## 0.2.0-beta.2
 

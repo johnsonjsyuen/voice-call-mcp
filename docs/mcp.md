@@ -119,8 +119,9 @@ no access.
 
 ### `say`
 
-Makes the voice agent say exactly the given words on an answered call. It sends xAI's `force_message` item, which
-synthesises the literal text with no model turn, so nothing is paraphrased. Use it when the wording matters (a number,
+Speaks the supplied text on an answered call using xAI's `force_message` or
+[local Kokoro for OpenAI](configuration.md#local-scripted-speech-for-openai).
+Neither path asks the conversational model to rephrase a line. Use it when the wording matters (a number,
 a name, a correction). To change how the agent behaves, use `update_call_context` instead.
 
 | Argument | Notes |
@@ -130,8 +131,10 @@ a name, a correction). To change how the agent behaves, use `update_call_context
 | `interrupt` | Default `false`: wait for the agent to finish her current sentence (an error is returned if she is still talking after about 15 seconds). `true`: stop her at once, flush the audio, cancel her response and speak |
 | `interruptible` | Default `true`. `false` drops the other party's audio until the line has finished |
 
-The line is added to the transcript as an `operator` entry (`[say] ...`), and the spoken text also appears as an
-`assistant` entry. Each `say` counts as one text input in the cost estimate. It is refused when the call isn't
+The line is logged as an `operator` entry. With xAI it also appears in the assistant
+transcript and counts as a text input. With OpenAI the call waits for the Asterisk
+playback acknowledgement. An interruption or timeout returns an error. A protected
+line finishes before another `say` can start, even with `interrupt=true`. It is refused when the call isn't
 answered, the voice session is closed, or a handoff has taken the agent off the line.
 
 ## Operator questions
@@ -169,7 +172,7 @@ A typical loop: `make_call`, then repeat `wait_for_call_event(call_id, since_seq
 
 ## Voice agent tools
 
-These are the functions the Grok voice session can call. They're listed so you know what the agent can do.
+These are the functions the realtime voice session can call. They're listed so you know what the agent can do.
 
 | Function | When |
 |---|---|

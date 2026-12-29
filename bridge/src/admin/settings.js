@@ -304,7 +304,7 @@ export function settingsForm(settings, section, search = '') {
     ${section==='provider' && settings.fields.some(f=>f.deployment && ['GROK_MODE','XAI_API_KEY'].includes(f.key)) ?
       html`<div class="line"><span>Saved voice changes</span>${button('Use for new calls','saveVoice')}</div>`:''}
     ${managed && section==='clients' ? html`<div class="line wrap"><strong>MCP endpoint</strong><span class="endpoint">${settings.mcpUrl}</span></div>` : ''}
-    ${section==='provider' ? html`<p class="notice">OpenAI uses token billing. Scripted disclosures, saved greetings, verbatim speech, voicemail and handoff on human answer require xAI.</p>` : ''}
+    ${section==='provider' ? html`<p class="notice">OpenAI uses token billing. For scripted disclosures, saved greetings, verbatim speech and voicemail, configure local Kokoro or use xAI.</p>` : ''}
     ${render(main)}
     ${advanced ? html`<details class="advanced" ${advancedOpen ? 'open' : ''}><summary>Advanced</summary>${render(advanced)}</details>` : ''}
     <div class="savebar"><span class="error" role="alert"></span><button class="primary" disabled>Save changes</button></div>
