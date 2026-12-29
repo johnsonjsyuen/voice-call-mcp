@@ -73,7 +73,7 @@ export function migrate(db: DatabaseSync): void {
     }
     const saved = db.prepare('SELECT key, value FROM settings').all();
     const managed = db.prepare("SELECT value FROM documents WHERE key = 'dashboard-keys'").get();
-    applySettings(Object.fromEntries(saved.map(({ key, value }) => [key, value])), JSON.parse(String(managed?.value ?? '[]')),sharedVoiceKey(db));
+    applySettings(Object.fromEntries(saved.map(({ key, value }) => [key, value])), JSON.parse(String(managed?.value ?? '[]')),sharedVoiceKey(db),sharedVoiceKey(db,'openai'));
   });
 }
 

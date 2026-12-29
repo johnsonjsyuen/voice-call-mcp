@@ -56,11 +56,14 @@ It publishes MCP on host loopback using `MCP_LISTEN_PORT`, with the container li
 |---|---|---|
 | `E2E_ISOLATED` | `false` | Set to `true` only on a [disposable test stack](setup.md#isolated-end-to-end-check) |
 | `GROK_MODE` | `mock` | `mock` or `live` |
-| `XAI_API_KEY` | | Required for `live`. Set with `./scripts/set-xai-key.sh` |
+| `XAI_API_KEY` | | Required for live xAI. Set with `./scripts/set-xai-key.sh` |
 | `XAI_REALTIME_URL` | `wss://api.x.ai/v1/realtime` | |
 | `MOCK_GROK_URL` | `ws://127.0.0.1:8091/v1/realtime` | The mock-grok container (`--profile mock`) |
 | `GROK_MODEL` | `grok-voice-latest` | |
-| `VOICE_PROVIDER` | `xai` | Installed realtime adapter. The bundled adapter uses Grok Voice |
+| `VOICE_PROVIDER` | `xai` | `xai` or `openai` |
+| `OPENAI_API_KEY` | | Required for live OpenAI. Keep this project key private |
+| `OPENAI_REALTIME_MODEL` | `gpt-realtime-2.1-mini` | OpenAI Realtime model ID |
+| `OPENAI_REALTIME_VOICE` | `marin` | Built-in OpenAI voice |
 | `GROK_VOICE` | `eve` | Select a [built-in voice or custom ID](https://docs.grok.com/developers/model-capabilities/audio/speech-to-speech#available-voices) under **Voice & languages** |
 | `GROK_LANGUAGE_HINT` | `en` | Transcription hint |
 | `INBOUND_VOICE_LANGUAGE` / `OUTBOUND_VOICE_LANGUAGE` | `en` | Preferred spoken language for each direction, e.g. `es` or `pt-BR` |
@@ -69,6 +72,76 @@ It publishes MCP on host loopback using `MCP_LISTEN_PORT`, with the container li
 | `GROK_TOOL_FORMAT` | `flat` | `flat` or `nested` function-tool JSON shape |
 | `OUTBOUND_GREET_WAIT_MS` | `2500` | How long the agent waits for the other side to speak first on outbound calls |
 | `BARGE_IN_SEND_CANCEL` | `false` | Send `response.cancel` when the caller talks over the agent |
+
+#### OpenAI Realtime
+
+Use **Settings → Voice providers → Edit account** to select **OpenAI Realtime**.
+Start in **Test** with the local mock service running. For live use, enter an OpenAI
+Platform project key in the OpenAI field and select **Live**. Save and wait for
+idle activation. For an environment-managed bridge set `VOICE_PROVIDER=openai`,
+`OPENAI_API_KEY` and `GROK_MODE=live`, then recreate the bridge with that environment.
+Dashboard-managed values take precedence. Switch back with `VOICE_PROVIDER=xai`
+or the same service selector. Each service retains its own key, model and voice.
+
+A saved voice preset overrides the shared provider. To switch just one assistant,
+add an OpenAI account, add a voice to it and select that preset for the assistant.
+Check the shared provider and mode with MCP `get_system_status`. Asterisk, gateway
+routing and MCP credentials stay unchanged. Mock mode uses only the mock key.
+**Mock voice alone does not prevent real dialling.** Run `node test/openai-check.ts`
+from `bridge/` after `npm ci` for an isolated test with a fake PBX.
+
+Live calls send audio, instructions, call context and tool results to OpenAI over
+the [Realtime WebSocket](https://developers.openai.com/api/docs/guides/voice-websockets).
+The [default model](https://developers.openai.com/api/docs/models/gpt-realtime-2.1-mini)
+uses PCMU audio and server VAD with automatic interruption. Caller transcription
+uses `gpt-transcribe` and the two-letter part of `GROK_LANGUAGE_HINT` when available.
+Grok tool nesting and explicit barge-in cancellation settings only apply to xAI.
+Check Platform usage for model and transcription charges. OpenAI voice estimates
+are unavailable (`estimated_cost_usd` is null). Carrier estimates remain separate.
+
+OpenAI supports `handoff_on_human` and `menu_choices` through the existing answer
+detector and Asterisk keypad controls. The classifier's audio is never played.
+When disclosure is enabled it plays after a likely human answers, before the
+owner's phone rings. A warm transfer keeps the brief private.
+
+#### Local scripted speech for OpenAI
+
+For disclosure, saved greetings, operator `say` and voicemail, use the optional
+Kokoro companion below. It receives only the text of each line, on loopback.
+The bridge converts its output to 8 kHz PCMU and sends it through Asterisk.
+There is no cloud speech fallback. xAI keeps its native scripted playback.
+
+1. On a trusted host, create a separate Python environment with `kokoro-onnx`,
+   `numpy` and `scipy`. Obtain compatible local model and voice files using the
+   [Kokoro ONNX project instructions](https://github.com/thewh1teagle/kokoro-onnx).
+   Review their licenses. The bridge installs and downloads nothing.
+2. From the repository root, start the companion in that environment.
+
+   ```sh
+   python scripts/kokoro-render.py /path/to/kokoro-v1.0.onnx /path/to/voices-v1.0.bin --port 8894 --voice af_sarah --language en-us
+   ```
+
+3. Add `KOKORO_PORT=8894` to the bridge environment and recreate the bridge.
+   Use the same network namespace as the renderer, for example Linux host
+   networking. The endpoint is fixed to `127.0.0.1`. Separate VM or container
+   loopbacks cannot reach each other. Keep this unauthenticated service private
+   and use a port under your control. Remove the variable to disable it.
+4. Verify wording, pronunciation, speed and language in a disposable setup
+   before use. The script goes directly to TTS. The selected local voice and
+   language apply to all scripts and can differ from the conversational voice.
+   Asterisk confirms delivery to its media core, not what a person heard.
+   `node test/scripted-check.ts` in `bridge/` exercises the integration using
+   synthetic audio without a model, external service or phone.
+
+Without a configured port the bridge refuses calls that require local scripts
+before dialling or answering and refuses `say`. Once configured, rendering occurs
+during the call. The bridge allows ten seconds for rendering and up to 120
+seconds of audio, subject to shorter call and voicemail limits. A failed or
+unacknowledged disclosure ends the call. An inbound voicemail greeting must
+finish before the beep. Outbound voicemail still requires a current callback
+task, a confirmed recording cue and quiet audio. A slow render can miss the
+three-second cue window, in which case the message is skipped. Keep scripts short.
+An interrupted line or missing playback acknowledgement never counts as success.
 
 ### Identity and prompts
 
@@ -186,7 +259,7 @@ and [install and reload the updated dialplan](asterisk.md) before enabling this 
 phone for up to the configured time. If you pick up, you talk directly to the caller. Busy, unreachable
 and unanswered calls go to voicemail. A caller who hangs up while ringing leaves no message.
 
-Live mode uses Grok Voice to read the greeting and transcribe the caller. Voicemail has no conversational
+Live mode uses Grok Voice or local Kokoro for the greeting and the selected realtime provider for transcription. Voicemail has no conversational
 tools or access to your standing instructions. The host saves caller details and a transcript without
 an audio file. See [Call Operator delivery](mcp.md#voicemail).
 

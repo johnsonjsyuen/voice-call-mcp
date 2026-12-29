@@ -3,6 +3,7 @@ import type { Ari } from './ari.ts';
 import type { CallStore } from './call-store.ts';
 import type { Runtime } from './call-types.ts';
 import { config, log } from './config.ts';
+import { playScript } from './scripted.ts';
 import { tone } from './audio.ts';
 import * as playback from './playback.ts';
 
@@ -12,7 +13,8 @@ const fallbackCue = tone(1000, 520);
 // enters the conversation handler or dispatches a tool, even on model errors.
 export function startVoicemail(rt: Runtime, ari: Ari, records: CallStore, hangup: () => void): void {
   const grok = rt.grok!;
-  const greeting = [config.disclosureGreeting && config.inboundDisclosure, config.voicemailGreeting].filter(Boolean).join(' ');
+  const voice = rt.speech ?? config;
+  const greeting = [voice.disclosureGreeting && voice.inboundDisclosure, config.voicemailGreeting].filter(Boolean).join(' ');
   let queuedUntil = 0;
   let idle: NodeJS.Timeout | undefined;
   let fallback: NodeJS.Timeout | undefined;
@@ -40,6 +42,24 @@ export function startVoicemail(rt: Runtime, ari: Ari, records: CallStore, hangup
     }
     listen();
   };
+  if (voice.voiceProvider==='openai') {
+    grok.on('event',ev=>{
+      if (rt.voicemailListening && ev.type==='conversation.item.input_audio_transcription.completed' && ev.transcript?.trim())
+        records.addTranscript(rt,'caller',ev.transcript.trim());
+      if (ev.type==='response.created') grok.send({type:'response.cancel'});
+    });
+    void playScript(rt,greeting,false).then(played=>{
+      if (!played || rt.ended || rt.rec.endReason) return;
+      rt.muted = true;
+      records.addTranscript(rt,'assistant',greeting);
+      rt.timers.push(setTimeout(()=>void beep(),160));
+    }).catch(()=>{
+      if (rt.ended || rt.rec.endReason) return;
+      rt.rec.endReason = 'voicemail_greeting_failed';
+      hangup();
+    });
+    return;
+  }
   const greetingPlayed = () => {
     if (!fallback || rt.ended || rt.rec.endReason) return;
     clearTimeout(fallback);

@@ -119,7 +119,7 @@ export async function prepareOwnerImport(stage: string, source: NodeJS.ProcessEn
     if (source.XAI_API_KEY && !db.prepare('SELECT 1 FROM voice_providers LIMIT 1').get()) {
       const { saveProfile } = await import('./profiles.ts');
       saveProfile({ action: 'saveProfile', collection: 'accounts', values: {
-        name: 'Previous voice account', adapter: config.voiceProvider,
+        name: 'Previous voice account', adapter: 'xai',
         mode: source.GROK_MODE === 'live' ? 'live' : 'mock', key: source.XAI_API_KEY,
         minute: config.costPerMinute, item: config.costPerTextItem,
       } }, [], []);

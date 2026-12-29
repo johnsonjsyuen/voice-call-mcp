@@ -37,6 +37,8 @@ export class Handoffs {
   checkHandoff(rt: Runtime, p: { mode?: HandoffMode; by?: 'agent' | 'operator'; humanAnswer?: boolean } = {}): Exclude<HandoffMode, 'off'> {
     if (maintenanceLocked()) throw new Error('Bridge is paused for an update.');
     if (!transfersEnabled()) throw new Error('Transfers are disabled by HANDOFF_ALLOWED_MODES.');
+    if (rt.script || (rt.rec.decision?.provider==='openai' && !p.humanAnswer && (!rt.disclosed || rt.greetingChoices || rt.rec.endReason)))
+      throw new Error('Wait for the opening and scripted speech to finish.');
     if (rt.outboundAnswer?.active && !p.humanAnswer) throw new Error('The outbound answer is still being handled.');
     const m = p.mode ?? rt.rec.handoffMode ?? 'off';
     if (rt.ended || rt.ending || rt.rec.status !== 'answered' || rt.aiDetached) throw new Error(`Call ${rt.rec.id} is not answered/active.`);
@@ -51,6 +53,7 @@ export class Handoffs {
 
   /** MCP handoff_call: the operator puts the call through (the agent tells the other party to hold first). */
   async handoff(rt: Runtime, p: { mode?: HandoffMode; brief?: string }): Promise<HandoffInfo> {
+    if (rt.script && !await rt.script.done) throw new Error('Script playback was not confirmed.');
     this.checkHandoff(rt, { mode: p.mode, by: 'operator' });
     this.host.operatorMessage(rt, `${config.ownerName} is taking over this call. Tell the other person in one short sentence that you're putting them through to them and ask them to hold. Say nothing else and do not call any tool.`);
     this.host.requestResponse(rt);
@@ -92,6 +95,7 @@ export class Handoffs {
         rt.handoff || rt.rec.handoff || rt.rec.calleeIsOwner || rt.rec.remoteParty === config.handoffTarget) {
       throw new Error('Live listening is unavailable for this call.');
     }
+    if (rt.script || (rt.rec.decision?.provider==='openai' && !rt.disclosed)) throw new Error('Wait for scripted speech to finish.');
     if (rt.listenerRequested) throw new Error('A live-listening invitation was already sent for this call.');
     rt.listenerRequested = true;
     const h: NonNullable<Runtime['handoff']> = { ownerChannelId: `listen-${rt.rec.id}`, listener: 'ringing' };
@@ -121,6 +125,7 @@ export class Handoffs {
 
   /** Only the owner's ARI channel can trigger this, never caller or media DTMF. */
   async takeOver(rt: Runtime): Promise<void> {
+    if (rt.script && !await rt.script.done) return;
     const h = rt.handoff;
     if (!transfersEnabled() || h?.listener !== 'listening' || h.ownerGone || rt.ended || rt.ending || rt.rec.handoff) return;
     const at = nowIso();
@@ -294,7 +299,7 @@ export class Handoffs {
 
   async connectOwner(rt: Runtime): Promise<void> {
     const h = rt.handoff, info = rt.rec.handoff;
-    if (!h || !info || rt.ended || h.connecting || (info.state !== 'briefing' && info.state !== 'ringing')) return;
+    if (!h || !info || rt.ended || rt.ending || rt.rec.endReason || h.connecting || (info.state !== 'briefing' && info.state !== 'ringing')) return;
     h.connecting = true;
     if (h.timer) clearTimeout(h.timer);
     // Never reconnect a caller to a bridge with audible private audio,
@@ -302,7 +307,7 @@ export class Handoffs {
     rt.muted = true;
     rt.media?.flush();
     if (rt.responseActive) rt.grok?.send({ type: 'response.cancel' });
-    const stale = () => rt.ended || h.ownerGone || rt.handoff !== h;
+    const stale = () => rt.ended || rt.ending || !!rt.rec.endReason || h.ownerGone || rt.handoff !== h;
     try {
       if (!rt.mediaChannelId) throw new Error('Missing media channel');
       await this.host.ari.mute(rt.mediaChannelId, 'in');

@@ -23,10 +23,10 @@ export class GrokSession extends EventEmitter {
         if (isBinary) { this.emit('binary_audio', data as Buffer); return; }
         let ev: any;
         try { ev = JSON.parse(data.toString()); } catch { return; }
-        this.emit('event', ev);
+        this.receive(ev);
       });
       ws.on('unexpected-response', (_req, res) => {
-        const msg = `realtime WebSocket refused: HTTP ${res.statusCode}${res.statusCode === 401 ? ' (check XAI_API_KEY)' : ''}`;
+        const msg = `realtime WebSocket refused: HTTP ${res.statusCode}${res.statusCode === 401 ? ' (check the selected voice API key)' : ''}`;
         log('grok', `${this.label}: ${msg}`);
         if (!opened) reject(new Error(msg));
         res.destroy();
@@ -41,6 +41,8 @@ export class GrokSession extends EventEmitter {
       ws.on('error', (e) => { if (!opened) reject(e); else log('grok', `${this.label}: socket error ${e.message}`); });
     });
   }
+
+  protected receive(event: Record<string, any>): void { this.emit('event', event); }
 
   get open(): boolean { return !!this.ws && this.ws.readyState === WebSocket.OPEN; }
 

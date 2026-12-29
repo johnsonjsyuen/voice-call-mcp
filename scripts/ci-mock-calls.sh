@@ -24,7 +24,7 @@ trap cleanup EXIT
 cd "$work"
 unset ENV_FILE OUT_DIR COMPOSE_FILE COMPOSE_ENV_FILES
 mkdir scripts prompts asterisk test
-cp "$root"/bridge/test/{sip-ua,phone-audio,e2e,inbound-hangup,inbound-delay}.ts test/
+cp "$root"/bridge/test/{sip-ua,sip-handoff,phone-audio,e2e,inbound-hangup,inbound-delay}.ts test/
 cp "$root"/scripts/{init-env,render-config}.sh scripts/
 cp "$root"/prompts/{base,operator-rules}.md prompts/
 cp -R "$root/asterisk/templates" asterisk/
@@ -32,7 +32,7 @@ cp "$root"/{.env.example,docker-compose.yml} .
 ./scripts/init-env.sh
 perl -pi -e 's/^HOST_LAN_IP=.*/HOST_LAN_IP=127.0.0.2/; s/^E2E_ISOLATED=.*/E2E_ISOLATED=true/; s/^VOICEMAIL_EXTENSION=.*/VOICEMAIL_EXTENSION=3199/' .env
 for setting in VOICEMAIL_EXTENSION=3199 GROK_MODE=mock ENABLE_REAL_WORLD_DIALLING=false ANDROID_GW_ENABLED=false \
-               HT813_GW_ENABLED=false SIPERB_ENABLED=false XAI_API_KEY= CALL_WEBHOOK_URL=; do
+               HT813_GW_ENABLED=false SIPERB_ENABLED=false XAI_API_KEY= OPENAI_API_KEY= CALL_WEBHOOK_URL=; do
   grep -Fxq "$setting" .env || { echo "Unsafe test configuration: ${setting%%=*}" >&2; exit 1; }
 done
 ./scripts/render-config.sh
@@ -50,16 +50,16 @@ docker cp asterisk/etc/. "$pbx:/etc/asterisk/"
 docker start "$pbx" >/dev/null
 network="container:$pbx"
 mock=$(docker run -d --network "$network" -e MOCK_HOST=127.0.0.1 "$image" node src/mock-grok.ts)
-bridge=$(docker create --network "$network" --user "$(id -u):$(id -g)" --env-file bridge.env "$image")
-# Docker Desktop may not share the host temporary directory with its Linux VM.
-docker cp -a data "$bridge:/data"
-docker cp -a prompts "$bridge:/prompts"
-docker cp -a .env "$bridge:/.env"
-docker cp -a test "$bridge:/app/test"
-docker start "$bridge" >/dev/null
-
-# Wait for ARI registration, not just a running process.
-docker exec "$bridge" node --input-type=module -e '
+start_bridge() {
+  bridge=$(docker create --network "$network" --user "$(id -u):$(id -g)" --env-file bridge.env "$@" "$image")
+  # Docker Desktop may not share the host temporary directory with its Linux VM.
+  docker cp -a data "$bridge:/data"
+  docker cp -a prompts "$bridge:/prompts"
+  docker cp -a .env "$bridge:/.env"
+  docker cp -a test "$bridge:/app/test"
+  docker start "$bridge" >/dev/null
+  # Wait for ARI registration, not just a running process.
+  docker exec "$bridge" node --input-type=module -e '
   for (let i = 0; i < 30; i++) {
     try {
       const response = await fetch("http://127.0.0.1:8790/healthz", {signal: AbortSignal.timeout(1000)});
@@ -69,7 +69,9 @@ docker exec "$bridge" node --input-type=module -e '
   }
   throw Error("Bridge did not connect to Asterisk");
 '
+}
 
+start_bridge
 docker exec "$bridge" sh -ec '
   node --version
   node test/sip-ua.ts register
@@ -78,6 +80,17 @@ docker exec "$bridge" sh -ec '
   node test/inbound-hangup.ts
   node test/inbound-delay.ts
 '
+channels=$(docker exec "$pbx" asterisk -rx 'core show channels count')
+echo "$channels"
+grep -q '^0 active channels' <<< "$channels"
+
+# Keep the isolated PBX, but use a clean bridge and replace mock-grok with
+# the scripted Realtime peer inside the handoff test process.
+docker rm -fv "$bridge" "$mock" >/dev/null
+bridge= mock=
+start_bridge -e SIP_HANDOFF_FIXTURE=true -e VOICE_PROVIDER=openai -e HANDOFF_TARGET=1005 \
+  -e HANDOFF_ALLOWED_MODES=warm,cold -e HANDOFF_CONNECT_TONE=false -e INBOUND_ANSWER_DELAY_MS=0
+docker exec "$bridge" node test/sip-handoff.ts
 channels=$(docker exec "$pbx" asterisk -rx 'core show channels count')
 echo "$channels"
 grep -q '^0 active channels' <<< "$channels"

@@ -26,6 +26,7 @@ import { Ari, type AriEvent } from './ari.ts';
 import { loadBaseTemplate, renderPrompt, writeBasePrompt, DEFAULT_BASE, type PromptSections } from './prompt.ts';
 import { MediaConn } from './media.ts';
 import { resolveSpeech, type Speech } from './profiles.ts';
+import { playScript, rendererPort } from './scripted.ts';
 import { voiceProvider } from './voice-provider.ts';
 import { readOperatorRules, webhookFor, webhookWants, fireCallWebhook, fireVoicemailWebhook, fireCallEndedWebhook, formatOwnerTime, type CallContextPayload } from './operator.ts';
 import { lookupCaller, callerSection, maskNumber, type CallerInfo } from './callers.ts';
@@ -379,6 +380,10 @@ export class CallManager extends EventEmitter {
     if (speech?.profile.agentId && speech.profile.agentId!==p.agentId) throw new Error('This client cannot place calls as that assistant.');
     const voice = speech ?? config;
     const language = p.language === undefined ? voice.languages.defaults.outbound : voice.languages.check(p.language);
+    if (voice.voiceProvider==='openai' && voice.disclosureGreeting && !voice.disclosure.trim())
+      throw new Error('Enter an outbound disclosure before dialling.');
+    if (voice.voiceProvider==='openai' && !rendererPort() && (voice.disclosureGreeting || voice.greetings.length || p.outboundVoicemail))
+      throw new Error('Configure local Kokoro for OpenAI scripted disclosure, saved greetings or outbound voicemail.');
     const voicemail = p.outboundVoicemail && approveOutboundMessage(p.outboundVoicemail, gateway);
     if (p.greetingId !== undefined) greetingChoices(voice.greetings, 'outbound', language, p.greetingId);
     const contact = findContact(dest);
@@ -442,6 +447,12 @@ export class CallManager extends EventEmitter {
       return;
     }
     try {
+      const voice = rt.speech ?? config;
+      if (voice.voiceProvider==='openai' && voice.disclosureGreeting && !rt.disclosed) {
+        if (!await this.localOpening(rt,voice.disclosure,false)) return;
+        rt.disclosed = true;
+        if (rt.outboundAnswer?.detector.kind!=='human') { rt.outboundAnswer?.resumeScreening(); return; }
+      }
       await this.handoffs.startHandoff(rt, { mode, by: 'agent', humanAnswer: true });
     } catch {
       if (rt.ended || rt.ending) return;
@@ -521,6 +532,8 @@ export class CallManager extends EventEmitter {
     if (!rt || rt.ended || rt.rec.status !== 'answered') throw new Error(`Call ${callId} is not answered/active.`);
     if (rt.rec.voicemail) throw new Error('This call is taking a voicemail.');
     if (rt.outboundAnswer?.active) throw new Error('The outbound answer is still being handled.');
+    if (rt.script && !await rt.script.done) throw new Error('Script playback was not confirmed.');
+    if (rt.ended || rt.ending || rt.rec.endReason || rt.script) throw new Error('Call unavailable for keypad input.');
     if (!/^[0-9*#A-Da-d]{1,32}$/.test(digits)) throw new Error('digits may only contain 0-9, *, #, A-D (max 32).');
     await this.ari.sendDtmf(rt.callerChannelId!, digits.toUpperCase());
     this.records.addTranscript(rt, 'dtmf_out', `${by} pressed ${digits}`);
@@ -536,6 +549,9 @@ export class CallManager extends EventEmitter {
     if (!rt || rt.ended || rt.rec.status !== 'answered') throw new Error(`Call ${callId} is not answered/active.`);
     if (rt.rec.voicemail) throw new Error('This call is taking a voicemail.');
     if (rt.outboundAnswer?.active) throw new Error('The outbound answer is still being handled.');
+    const local = (rt.speech ?? config).voiceProvider==='openai';
+    if (local && !rendererPort()) throw new Error('Verbatim say requires xAI or local Kokoro.');
+    if (local && !rt.disclosed) throw new Error('Wait for the disclosure before using say.');
     if (rt.greetingChoices) throw new Error('Wait for the opening greeting before using say.');
     const line = text.trim();
     if (!line) throw new Error('text must not be empty.');
@@ -547,9 +563,17 @@ export class CallManager extends EventEmitter {
     // A transfer may reuse a listener's channel, so track the leg and the transfer itself.
     const leg = rt.handoff, attempt = rt.rec.handoff;
     let interrupted = false;
+    if (rt.script) {
+      const script = rt.script;
+      if (o.interrupt && script.interruptible) {
+        script.controller.abort('interrupted');
+        interrupted = true;
+      }
+      if (!await script.done && !interrupted) throw new Error('Previous speech did not finish.');
+    }
     if (o.interrupt) {
       if (rt.greetTimer) { clearTimeout(rt.greetTimer); rt.greetTimer = undefined; }
-      interrupted = playback.cutPlayback(rt) !== undefined;
+      interrupted = playback.cutPlayback(rt) !== undefined || interrupted;
       if (rt.responseActive) {
         interrupted = true;
         rt.grok.send({ type: 'response.cancel' });
@@ -564,6 +588,14 @@ export class CallManager extends EventEmitter {
     if (rt.ended || !rt.grok?.open) throw new Error('The call ended before the line could be spoken.');
     if (rt.ending || rt.muted || rt.aiDetached || rt.handoff !== leg || rt.rec.handoff !== attempt) {
       throw new Error('Call leg changed while waiting to speak.');
+    }
+    if (local) {
+      if (rt.rec.endReason || rt.responseActive || rt.responseQueued || rt.script) throw new Error('Another turn is still active.');
+      if (rt.greetTimer) { clearTimeout(rt.greetTimer); rt.greetTimer = undefined; }
+      const played = await playScript(rt,line,o.interruptible!==false).finally(()=>this.resumeAfterScript(rt));
+      this.records.addTranscript(rt,'operator',played ? '[say] '+line : '[say interrupted]');
+      if (!played) throw new Error('Local speech was interrupted.');
+      return { interrupted };
     }
     rt.protectedSpeech = o.interruptible === false;
     rt.responseActive = true; // the force_message turn is the response; no response.create
@@ -654,8 +686,8 @@ export class CallManager extends EventEmitter {
       ai_session_seconds: Math.round(r.aiSeconds),
       text_inputs: r.textItems,
       gateway: r.gateway, gateway_reason: r.gatewayReason, carrier: carrierEstimate(r),
-      estimated_cost_usd: Number(r.estimatedCostUsd.toFixed(4)),
-      cost_basis: `${r.mode === 'mock' ? 'MOCK session, not billed. ' : ''}$${config.costPerMinute}/min of realtime session + $${config.costPerTextItem} per text input`,
+      estimated_cost_usd: r.estimatedCostUsd == null ? null : Number(r.estimatedCostUsd.toFixed(4)),
+      cost_basis: r.decision?.provider==='openai' ? (r.mode==='mock' ? 'Mock, not billed' : 'OpenAI usage billed by tokens. Estimate unavailable.') : `${r.mode === 'mock' ? 'MOCK session, not billed. ' : ''}$${config.costPerMinute}/min of realtime session + $${config.costPerTextItem} per text input`,
       barge_ins: r.bargeIns,
       session_context: r.sessionContext,
       handoff_mode: r.handoffMode, handoff: r.handoff,
@@ -691,7 +723,7 @@ export class CallManager extends EventEmitter {
     return {
       id, ...p, liveUpdates: [], mode: speech?.mode ?? config.mode, status:'queued',followUps:[],transcript:[],
       createdAt:continuation?.createdAt ?? nowIso(), ringingAt:continuation?.ringingAt, ringAttempt:continuation?.ringAttempt,
-      aiSeconds: 0, textItems: 0, bargeIns: 0, estimatedCostUsd: 0,
+      aiSeconds: 0, textItems: 0, bargeIns: 0, estimatedCostUsd: p.decision?.provider==='openai' ? null : 0,
     };
   }
 
@@ -979,6 +1011,11 @@ export class CallManager extends EventEmitter {
     let speech:Speech|undefined;
     try { speech = pending?.speech ?? resolveSpeech(line?.id,profileId); }
     catch { return reject('assistant_unavailable'); }
+    const voice = speech ?? config;
+    if (voice.voiceProvider==='openai' && voice.disclosureGreeting && !voice.inboundDisclosure.trim())
+      return reject('invalid_disclosure');
+    if (voice.voiceProvider==='openai' && !rendererPort() && (voicemail || voice.disclosureGreeting || voice.greetings.length))
+      return reject('unsupported_voice_feature');
     const maxDurationSec = callDurationLimit(voicemail ? config.voicemailMaxSeconds : line?.limits?.defaultSeconds ?? config.defaultCallSeconds,
       line?.limits?.maxSeconds, config.maxCallSeconds);
     const rt = this.newRuntime({
@@ -1114,6 +1151,7 @@ export class CallManager extends EventEmitter {
     conn.on('start', () => { void this.startGrok(rt); });
     conn.on('audio', (buf: Buffer) => {
       if (rt.media !== conn || rt.ended || rt.rec.endReason || (rt.rec.voicemail && !rt.voicemailListening)) return;
+      if (rt.script && !rt.script.interruptible && !rt.outboundAnswer?.active) return;
       if (!rt.outboundAnswer?.audio(buf)) rt.grok?.appendAudio(buf);
     });
     conn.on('dtmf', (digit: string) => this.onDtmfIn(rt, digit));
@@ -1146,10 +1184,11 @@ export class CallManager extends EventEmitter {
     if (!rt.rec.voicemail) {
       grok.on('event', (ev: any) => this.onGrok(rt, ev));
       grok.on('binary_audio', (buf: Buffer) => {
-        if (!rt.greetingChoices || !rt.disclosed) playback.playAudio(rt, buf, 'binary');
+        if (!rt.script && (!rt.greetingChoices || !rt.disclosed)) playback.playAudio(rt, buf, 'binary');
       });
     }
     grok.on('close', (code: number) => {
+      rt.script?.controller.abort('disconnected');
       if (!rt.ended && (rt.aiDetached || rt.rec.handoff?.state === 'connected')) {
         // After a handoff the call belongs to the owner: losing the AI only ends monitoring.
         if (!rt.aiDetached) void this.handoffs.detachAi(rt, `Voice AI disconnected (${code}); monitoring stopped, call continues`);
@@ -1197,9 +1236,16 @@ export class CallManager extends EventEmitter {
         : 'Ask if they can call back using the displayed caller ID. If unavailable, ask for their best number and time instead. Take a short message.';
       this.operatorMessage(rt, `The owner could not take the call. Introduce yourself briefly. ${request} Use take_message once and end the call politely. Do not offer another transfer.`);
     }
-    if (voice.disclosureGreeting) {
+    if (voice.disclosureGreeting && (voice.voiceProvider!=='openai' || !rt.disclosed)) {
       // Optional AI-disclosure line (DISCLOSURE_GREETING=on), spoken verbatim before anything else. It's a full turn: no response.create.
       const disclosure = rt.rec.direction === 'inbound' ? voice.inboundDisclosure : voice.disclosure;
+      if (voice.voiceProvider==='openai') {
+        if (!await this.localOpening(rt,disclosure,false)) return;
+        rt.disclosed = true;
+        rt.wantResponse = false;
+        this.requestResponse(rt);
+        return;
+      }
       rt.protectedSpeech = true;
       rt.responseActive = true; // the force_message turn is about to start
       grok.send({
@@ -1219,8 +1265,32 @@ export class CallManager extends EventEmitter {
     }
   }
 
+  private resumeAfterScript(rt:Runtime) {
+    if (rt.wantResponse && !rt.script && !rt.rec.endReason) {
+      rt.wantResponse = false;
+      this.requestResponse(rt);
+    }
+  }
+
+  private async localOpening(rt:Runtime,text:string,interruptible:boolean) {
+    try {
+      const played = await playScript(rt,text,interruptible);
+      if (played) this.records.addTranscript(rt,'assistant',text);
+      else this.records.addTranscript(rt,'event','Greeting interrupted');
+      return played;
+    } catch {
+      if (!rt.ended && !rt.ending) {
+        rt.rec.endReason ??= 'script_playback_failed';
+        rt.ending = true;
+        await this.hangupCaller(rt);
+      }
+      return false;
+    }
+  }
+
   private sessionConfig(rt: Runtime) {
     return {
+      ...((rt.speech ?? config).voiceProvider==='openai' && rt.rec.voicemail ? {listenOnly:true} : {}),
       voice: (rt.speech ?? config).voice,
       instructions: rt.rec.voicemail ? 'Transcribe the caller. Remain silent.' : this.buildInstructions(rt) +
         (rt.greetingChoices ? '\nCall choose_greeting now without speaking. Use only the supplied IDs.' : ''),
@@ -1254,6 +1324,10 @@ export class CallManager extends EventEmitter {
       return;
     }
     rt.rec.greetingId = greeting.id;
+    if ((rt.speech ?? config).voiceProvider==='openai') {
+      void this.localOpening(rt,greeting.text,true).then(()=>this.resumeAfterScript(rt));
+      return;
+    }
     rt.responseActive = true;
     rt.grok?.send({
       type: 'conversation.item.create',
@@ -1262,7 +1336,12 @@ export class CallManager extends EventEmitter {
   }
 
   private onGrok(rt: Runtime, ev: any): void {
-    if (rt.ended || rt.aiDetached) return;
+    if (rt.ended || rt.aiDetached || (rt.rec.endReason && (rt.speech ?? config).voiceProvider==='openai')) return;
+    if (rt.script && ev.type?.startsWith('response.')) {
+      if (ev.type==='response.created') rt.grok?.send({type:'response.cancel'});
+      return;
+    }
+    if (rt.script && !rt.script.interruptible && ev.type?.startsWith('input_audio_buffer.')) return;
     if (rt.greetingChoices && rt.disclosed && /^response\.(output_)?audio/.test(ev.type)) return;
     switch (ev.type) {
       case 'session.updated': return;
@@ -1365,7 +1444,7 @@ export class CallManager extends EventEmitter {
   private bargeIn(rt: Runtime): void {
     const playedMs = playback.cutPlayback(rt);
     if (playedMs === undefined) return;
-    if ((rt.speech ?? config).bargeInCancel && rt.responseActive) rt.grok?.send({ type: 'response.cancel' });
+    if ((rt.speech ?? config).voiceProvider!=='openai' && (rt.speech ?? config).bargeInCancel && rt.responseActive) rt.grok?.send({ type: 'response.cancel' });
     rt.rec.bargeIns++;
     this.records.addTranscript(rt, 'event', `Caller interrupted the AI after ${Math.round(playedMs)} ms; playback flushed`);
   }
@@ -1378,13 +1457,13 @@ export class CallManager extends EventEmitter {
    */
   private requestResponse(rt: Runtime): void {
     if (!rt.grok?.open || rt.ended || rt.ending || rt.muted) return;
-    if (rt.responseActive) { rt.wantResponse = true; return; }
+    if (rt.responseActive || rt.script) { rt.wantResponse = true; return; }
     if (rt.responseQueued) return; // one response.create covers every note added meanwhile
     rt.responseQueued = true;
     void playback.waitForPlayback(rt).then(() => {
       rt.responseQueued = false;
       if (!rt.grok?.open || rt.ended) return;
-      if (rt.responseActive) { rt.wantResponse = true; return; }
+      if (rt.responseActive || rt.script) { rt.wantResponse = true; return; }
       if (rt.callerSpeaking) { rt.deferredResponse = true; return; }
       rt.responseActive = true;
       rt.grok.send({ type: 'response.create' });
@@ -1397,7 +1476,7 @@ export class CallManager extends EventEmitter {
     rt.afterSpeechTimer = setTimeout(() => {
       rt.afterSpeechTimer = undefined;
       rt.deferredResponse = false;
-      if (rt.ended || rt.muted || !rt.grok?.open || rt.respCount !== seen || rt.responseActive) return; // the caller's turn already got a response
+      if (rt.ended || rt.muted || rt.script || !rt.grok?.open || rt.respCount !== seen || rt.responseActive) return; // the caller's turn already got a response
       rt.responseActive = true;
       rt.grok.send({ type: 'response.create' });
     }, 1200);
@@ -1552,6 +1631,7 @@ export class CallManager extends EventEmitter {
 
   // ---- teardown --------------------------------------------------------------
   private async hangupCaller(rt: Runtime): Promise<void> {
+    rt.script?.controller.abort('ended');
     // ChannelDestroyed will call teardown; make sure it happens even if the event is missed
     setTimeout(() => { if (!rt.ended) void this.teardown(rt); }, 3000).unref();
     if (rt.callerChannelId) await this.ari.hangup(rt.callerChannelId).catch(() => undefined);
@@ -1574,6 +1654,7 @@ export class CallManager extends EventEmitter {
     if (rt.ended) return;
     rt.ended = true;
     if (rt.rec.carrierRate) rt.rec.endedAt ??= nowIso();
+    rt.script?.controller.abort('ended');
     rt.outboundAnswer?.teardown();
     rt.timers.forEach(clearTimeout);
     if (rt.dtmfTimer) clearTimeout(rt.dtmfTimer);
@@ -1620,7 +1701,7 @@ export class CallManager extends EventEmitter {
       catch { log('store', 'Could not update callback task. Check database access and free space.'); }
     }
     this.sendCallEnded(rt);
-    log('calls', `${rec.id} finished: ${rec.status} (${rec.endReason ?? ''}) ai=${rec.aiSeconds.toFixed(1)}s est=$${rec.estimatedCostUsd.toFixed(4)}`);
+    log('calls', `${rec.id} finished: ${rec.status} (${rec.endReason ?? ''}) ai=${rec.aiSeconds.toFixed(1)}s estimate=${rec.estimatedCostUsd?.toFixed(4) ?? 'unavailable'}`);
     for (const [ch, id] of this.byChannel) if (id === rec.id) this.byChannel.delete(ch);
     // keep the finished call in memory for a while for fast lookups
     setTimeout(() => this.calls.delete(rec.id), 30 * 60 * 1000).unref();

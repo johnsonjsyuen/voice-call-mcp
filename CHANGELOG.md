@@ -5,6 +5,8 @@ minor versions may include breaking changes.
 
 ## Unreleased
 
+- Add opt-in OpenAI Realtime voice accounts for conversational calls. xAI remains the default. OpenAI supports human-answer handoff and menu navigation, plus scripted disclosure, greetings, operator speech and voicemail with an optional local Kokoro renderer.
+
 ## 0.2.0-beta.2
 
 - macOS setup checks hardware virtualisation before installing or starting Colima and explains when a VM needs nested virtualisation.

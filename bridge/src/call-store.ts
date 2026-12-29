@@ -42,8 +42,9 @@ export class CallStore {
       rt.rec.aiSeconds = (rt.grok?.seconds() ?? 0) + (rt.outboundAnswer?.seconds() ?? 0);
       rt.rec.textItems = (rt.grok?.textItems ?? 0) + (rt.outboundAnswer?.textItems() ?? 0);
     }
-    rt.rec.estimatedCostUsd = (rt.rec.aiSeconds / 60) * rates.minute + rt.rec.textItems * rates.item;
-    this.persist(rt.rec,rt.ended,rates);
+    const openai = (rt.speech ?? config).voiceProvider==='openai';
+    rt.rec.estimatedCostUsd = openai ? null : (rt.rec.aiSeconds / 60) * rates.minute + rt.rec.textItems * rates.item;
+    this.persist(rt.rec,rt.ended,openai ? undefined : rates);
     if (rt.lastStatus !== rt.rec.status) {
       rt.lastStatus = rt.rec.status;
       this.emitEvent({ type: TERMINAL.includes(rt.rec.status) ? 'call_ended' : 'status', call_id: rt.rec.id, status: rt.rec.status, end_reason: rt.rec.endReason });
@@ -66,7 +67,7 @@ export class CallStore {
     const carrier = carrierEstimate(r);
     const lines = [`# ${r.id}`, '', `- Direction: ${r.direction}`, `- Party: ${r.remoteParty}`, `- Status: ${r.status} (${r.endReason ?? ''})`,
       `- Mode: ${r.mode}`, ...(r.handoff ? [`- Handoff: ${r.handoff.mode} ${r.handoff.state}${r.handoff.failedReason ? ` (${r.handoff.failedReason})` : ''}${r.handoff.message ? `; message from ${r.handoff.message.from}: ${r.handoff.message.message}${r.handoff.message.callback_number ? ` (call back ${r.handoff.message.callback_number})` : ''}` : ''}`] : []), `- Objective: ${r.objective}`, `- Outcome: ${r.outcome ?? '-'}`, `- Summary: ${r.summary ?? '-'}`,
-      `- Follow-ups: ${r.followUps.join('; ') || '-'}`, `- AI session: ${r.aiSeconds.toFixed(1)} s, text inputs ${r.textItems}, est. $${r.estimatedCostUsd.toFixed(4)}`,
+      `- Follow-ups: ${r.followUps.join('; ') || '-'}`, `- AI session: ${r.aiSeconds.toFixed(1)} s, text inputs ${r.textItems}, estimate (USD): ${r.estimatedCostUsd?.toFixed(4) ?? 'unavailable'}`,
       ...(carrier ? [`- Carrier (${r.gateway}): ${carrier.connected_seconds} s, est. ${carrier.estimated_cost ?? 'unknown'} ${carrier.currency}`] : []),
       '', '## Transcript', '',
       ...r.transcript.map(storedTurn).map((e) => `- \`${e.t.slice(11, 19)}\` **${e.role}**: ${e.text}`)];

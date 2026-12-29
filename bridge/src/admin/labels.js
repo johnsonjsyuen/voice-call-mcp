@@ -10,14 +10,14 @@ export const sections = {
   extensions: ['Extensions','device','',''],
   providers: ['SIP providers','link','',''],
   profiles: ['Assistant settings','contacts',
-    'AGENT_NAME AI_CALLER_ID_NAME GROK_VOICE INBOUND_VOICE_LANGUAGE OUTBOUND_VOICE_LANGUAGE VOICE_LANGUAGES VOICE_GREETINGS DISCLOSURE_GREETING INBOUND_DISCLOSURE_TEXT DISCLOSURE_TEXT',
+    'AGENT_NAME AI_CALLER_ID_NAME GROK_VOICE OPENAI_REALTIME_VOICE INBOUND_VOICE_LANGUAGE OUTBOUND_VOICE_LANGUAGE VOICE_LANGUAGES VOICE_GREETINGS DISCLOSURE_GREETING INBOUND_DISCLOSURE_TEXT DISCLOSURE_TEXT',
     'GROK_LANGUAGE_HINT BARGE_IN_SEND_CANCEL'],
   accounts: ['Voice providers','link','',''],
   presets: ['Voice presets','activity','',''],
   storage: ['Storage','storage','',''],
   retention: ['Data retention','clock','',''],
   assistants: ['Agent connections','contacts','',''],
-  provider: ['Voice service','activity','VOICE_PROVIDER GROK_MODE XAI_API_KEY','GROK_MODEL GROK_TOOL_FORMAT XAI_REALTIME_URL MOCK_GROK_URL'],
+  provider: ['Voice service','activity','VOICE_PROVIDER GROK_MODE XAI_API_KEY OPENAI_API_KEY','GROK_MODEL OPENAI_REALTIME_MODEL GROK_TOOL_FORMAT XAI_REALTIME_URL MOCK_GROK_URL'],
   dashboard: ['Dashboard access','lock','DASHBOARD_DATE_FORMAT DASHBOARD_LAN_ENABLED','DASHBOARD_PORT DASHBOARD_ORIGIN'],
   updates: ['Software updates','refresh','UPDATE_TRACK UPDATE_AUTO_INSTALL UPDATE_MAINTENANCE_WINDOW',''],
   phones: ['Phone server/PBX','link','PBX_TYPE HOST_LAN_IP','ARI_URL ARI_USER ARI_PASSWORD MEDIA_WS_PASSWORD MEDIA_LISTEN_HOST MEDIA_PORT AST_CONTAINER PBX_SSH_HOST PBX_SSH_USER ANDROID_GATEWAY_HOST ANDROID_GATEWAY_BIND ANDROID_GATEWAY_PORT'],
@@ -39,7 +39,7 @@ export const names = {
   VOICE_PROVIDER:'Voice provider', DASHBOARD_DATE_FORMAT:'Date & time format',
   OWNER_NAME: 'Your name', AGENT_NAME: 'Assistant name', OWNER_TIMEZONE: 'Time zone', HOME_COUNTRY_CODE: 'Home country or region',
   AI_CALLER_ID_NAME: 'Caller name on internal phones', AI_CALLER_ID_NUM: 'Assistant extension',
-  GROK_VOICE: 'Speaking voice', INBOUND_VOICE_LANGUAGE: 'Language when answering', OUTBOUND_VOICE_LANGUAGE: 'Language when calling',
+  GROK_VOICE: 'Grok voice', INBOUND_VOICE_LANGUAGE: 'Language when answering', OUTBOUND_VOICE_LANGUAGE: 'Language when calling',
   VOICE_LANGUAGE_POLICY: 'Languages the assistant can switch to', VOICE_LANGUAGES: 'Conversation languages',
   GROK_LANGUAGE_HINT: 'Language hint for speech recognition', BARGE_IN_SEND_CANCEL: 'Stop generating speech when interrupted',
   OUTBOUND_GREET_WAIT_MS: 'Wait for an answer on outgoing calls', DISCLOSURE_GREETING: 'Announce AI and transcription',
@@ -54,12 +54,13 @@ export const names = {
   HANDOFF_MONITOR_MAX_SECONDS: 'Listening time limit', DEFAULT_CALL_SECONDS: 'Initial time limit for internal calls',
   MAX_CALL_SECONDS: 'Maximum call length', MAX_CONCURRENT_CALLS: 'Simultaneous calls', RING_TIMEOUT_SECONDS: 'Ring time for internal calls',
   ALLOWED_EXTENSIONS: 'Extensions the assistant can call', DENIED_PREFIXES: 'Blocked number prefixes',
-  COST_PER_MINUTE_USD: 'Voice cost per minute (USD)', COST_PER_TEXT_ITEM_USD: 'Cost per text item (USD)',
+  COST_PER_MINUTE_USD: 'xAI cost per minute (USD)', COST_PER_TEXT_ITEM_USD: 'xAI cost per text item (USD)',
   DASHBOARD_PASSWORD: 'Dashboard password', DASHBOARD_LAN_ENABLED: 'Allow access on the local network',
   DASHBOARD_PORT: 'Dashboard port', DASHBOARD_ORIGIN: 'Private HTTPS address',
   UPDATE_TRACK: 'Release channel', UPDATE_AUTO_INSTALL: 'Install updates automatically', UPDATE_MAINTENANCE_WINDOW: 'Installation window',
-  GROK_MODE: 'Connection mode', XAI_API_KEY: 'xAI API key', GROK_MODEL: 'Voice model', GROK_TOOL_FORMAT: 'Tool message format',
-  XAI_REALTIME_URL: 'Live service address', MOCK_GROK_URL: 'Test service address', E2E_ISOLATED: 'Isolated test environment',
+  OPENAI_API_KEY:'OpenAI API key', OPENAI_REALTIME_MODEL:'OpenAI model', OPENAI_REALTIME_VOICE:'OpenAI voice',
+  GROK_MODE: 'Connection mode', XAI_API_KEY: 'xAI API key', GROK_MODEL: 'Grok model', GROK_TOOL_FORMAT: 'Tool message format',
+  XAI_REALTIME_URL: 'xAI service address', MOCK_GROK_URL: 'Test service address', E2E_ISOLATED: 'Isolated test environment',
   CALL_WEBHOOK_URL: 'Send call events to', CALL_WEBHOOK_SECRET: 'Signing secret', CALL_ENDED_WEBHOOK: 'Send full transcripts after calls',
   CALL_WEBHOOK_AUTH: 'Authentication method', CALL_WEBHOOK_TIMEOUT_MS: 'Delivery timeout', SCREENED_CALL_DEBOUNCE_MS: 'Group repeat missed calls within',
   MCP_TOKEN: 'Assistant access token', MCP_LISTEN_HOST: 'MCP server address', MCP_LISTEN_PORT: 'MCP server port',
@@ -146,6 +147,7 @@ export const choices = {
   e164:'International (+ and country code)', pstn:'Local and international prefixes', mock:'Test voice', live:'Live voice',
 };
 export function friendlyError(message) {
+  if (message.includes('OPENAI_API_KEY')) return 'Enter your OpenAI API key before switching to live voice.';
   if (message.includes('XAI_API_KEY')) return 'Enter your xAI API key before switching to live voice.';
   if (/^Voice language .+ is not permitted/.test(message)) return 'Allow both the answering and calling languages, or change them to match your selection.';
   if (message.includes('VOICE_LANGUAGES')) return 'Select at least one language for this policy.';

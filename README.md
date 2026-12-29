@@ -2,8 +2,8 @@
 
 **[Beta (v0.2.0-beta.2)](docs/release-notes.md).** Give an AI agent a real phone line. Connect an Android phone or an
 analog telephone adapter so your agent can make calls, answer incoming calls and put callers through to you.
-Voice Call MCP is a self-hosted bridge between [Asterisk](https://www.asterisk.org/) and the
-Grok Voice realtime API. You can start with a [SIP app](docs/devices.md#softphones) on your local network.
+Voice Call MCP is a self-hosted bridge between [Asterisk](https://www.asterisk.org/) and
+Grok Voice or [OpenAI Realtime](docs/configuration.md#openai-realtime). You can start with a [SIP app](docs/devices.md#softphones) on your local network.
 
 Grok Bot or another MCP client can direct calls over Streamable HTTP with a bearer token.
 Optional webhooks notify your agent about events such as incoming calls and voicemail.
@@ -27,7 +27,7 @@ What it does:
 flowchart LR
   P[Phones and gateways<br/>softphones, Siperb, ATA, Android] <-->|SIP / RTP| A[Your Asterisk]
   A <-->|ARI + chan_websocket audio| B[Voice Call MCP]
-  B <-->|realtime voice| X[Grok Voice API]
+  B <-->|realtime voice| X[Grok Voice or OpenAI Realtime]
   G[Grok Bot or other MCP client] -->|MCP tools| B
   B -->|webhooks| G
 ```
@@ -96,7 +96,7 @@ The voice agent talks to strangers, so it gets as little as possible:
 
 - **Minimise context.** Only send the facts needed for this call in `instructions` and `context_pack`.
   Global instructions and inbound defaults apply to agent conversations. Voicemail uses its own greeting.
-  Live sessions send audio and the rendered prompt to xAI.
+  Live sessions send audio and the rendered prompt to the selected voice provider (xAI or OpenAI).
 - **Contact details on request.** The `contact` field holds details the agent may give, one item at a time, only when
   the other party asks.
 - **Keypad privacy.** Keep PINs and one-time codes out of calls. Keypad digits can appear in transcripts and

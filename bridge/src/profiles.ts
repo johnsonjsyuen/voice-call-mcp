@@ -7,7 +7,7 @@ import { config } from './config.ts';
 import { database, transaction } from './store.ts';
 import { languageCode, languagePolicy } from './languages.ts';
 import { readGreetings } from './greetings.ts';
-import { isVoiceProvider } from './voice-catalog.ts';
+import { isVoiceProvider, openaiEndpoint, validateOpenAI } from './voice-catalog.ts';
 import type { PhoneSystem } from './phone-system.ts';
 
 const id = z.string().regex(/^v-[a-f0-9]{16}$/);
@@ -99,6 +99,8 @@ export function saveProfile(input:Edit, systems:PhoneSystem[], assigned:string[]
     if (collection==='accounts') {
       const a = account.parse(values);
       unique(a.name);
+      if (prior && prior.adapter!==a.adapter && db.prepare('SELECT 1 FROM voice_presets WHERE provider_id=?').get(key))
+        throw new Error('Move the presets before changing this account’s service.');
       let ref = prior?.adapter === a.adapter ? prior.api_key_ref : null;
       if (a.key || !ref) {
         db.prepare('DELETE FROM voice_keys.credentials WHERE account_id=?').run(key);
@@ -115,7 +117,9 @@ export function saveProfile(input:Edit, systems:PhoneSystem[], assigned:string[]
     } else if (collection==='presets') {
       const p = preset.parse(values);
       unique(p.name,p.providerId);
-      if (!db.prepare('SELECT 1 FROM voice_providers WHERE id=?').get(p.providerId)) throw new Error('Select a voice account.');
+      const provider = db.prepare('SELECT adapter FROM voice_providers WHERE id=?').get(p.providerId);
+      if (!provider) throw new Error('Select a voice account.');
+      if (provider.adapter==='openai') validateOpenAI(p.model,p.voice);
       if (p.languageSettings) languages(p.languageSettings);
       const policy = p.languageSettings === undefined ? prior?.language_settings ?? null :
         p.languageSettings ? JSON.stringify(p.languageSettings) : null;
@@ -163,13 +167,14 @@ export function resolveSpeech(line?:string,override?:string) {
   const p = library.profiles.find(a=>a.id===selected.id)!;
   const preset = library.presets.find(v=>v.id===p.presetId);
   const account = library.accounts.find(a=>a.id===preset?.providerId);
-  let xaiKey = '';
+  if (preset && account?.adapter==='openai') validateOpenAI(preset.model,preset.voice);
+  let secret = '';
   if (account?.mode==='live') {
     attachKeys(database(),config.dataDir);
     const row = database().prepare(`SELECT secret FROM voice_keys.credentials c JOIN voice_providers v
       ON v.api_key_ref=c.id AND v.id=c.account_id WHERE v.id=?`).get(account.id);
     if (!row) throw new Error('Add the API key for the selected voice account.');
-    xaiKey = String(row.secret);
+    secret = String(row.secret);
   }
   return {
     profile:p, agentName:p.name, languages:languages(preset?.languageSettings ?? p), greetings:readGreetings(JSON.stringify(p.greetings)),
@@ -178,9 +183,10 @@ export function resolveSpeech(line?:string,override?:string) {
     model:preset?.model ?? config.model,voice:preset?.voice ?? config.voice,languageHint:preset?.hint ?? config.languageHint,
     bargeInCancel:preset?.interrupt ?? config.bargeInCancel,outboundGreetWaitMs:preset ? preset.delay*1000 : config.outboundGreetWaitMs,
     costPerMinute:account?.minute ?? config.costPerMinute,costPerTextItem:account?.item ?? config.costPerTextItem,
-    xaiKey:account ? xaiKey : config.xaiKey,
+    xaiKey:account ? (account.adapter==='xai' ? secret : '') : config.xaiKey,
+    openaiKey:account ? (account.adapter==='openai' ? secret : '') : config.openaiKey,
     // A new account's credential must never follow a legacy endpoint override.
-    liveUrl:account ? 'wss://api.x.ai/v1/realtime' : config.liveUrl,mockUrl:config.mockUrl,
+    liveUrl:account ? (account.adapter==='openai' ? openaiEndpoint : 'wss://api.x.ai/v1/realtime') : config.liveUrl,mockUrl:config.mockUrl,
   };
 }
 export type Speech = NonNullable<ReturnType<typeof resolveSpeech>>;

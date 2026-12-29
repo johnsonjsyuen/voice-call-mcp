@@ -23,7 +23,7 @@ const phoneReady = !!config.ariPassword && !!config.mediaPassword;
 if (!!config.ariPassword !== !!config.mediaPassword) fatal('Configure both phone server and media passwords.');
 if (config.mcpToken && config.mcpToken.length < 32) fatal('MCP_TOKEN is too short. Run ./scripts/init-env.sh.');
 try { database(); recoverCallbacks(); } catch (e: any) { fatal(e.message); }
-if (config.mode==='live' && !config.xaiKey) fatal('Add the live voice API key or select Test in Voice providers.');
+if (config.mode==='live' && !(config.voiceProvider==='openai' ? config.openaiKey : config.xaiKey).trim()) fatal('Add the live voice API key or select Test in Voice providers.');
 log('main', 'Starting Voice Calls');
 const ari = new Ari(config.ariUrl, config.ariUser, config.ariPassword, config.ariApp);
 const calls = new CallManager(ari);

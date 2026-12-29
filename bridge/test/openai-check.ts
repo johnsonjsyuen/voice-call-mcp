@@ -1,0 +1,186 @@
+// No carrier, PBX or provider network access. Exercise the authenticated MCP
+// entry point against a local GA Realtime peer and synthetic PCMU frames.
+import assert from 'node:assert/strict';
+import { EventEmitter, once } from 'node:events';
+import { setTimeout as wait } from 'node:timers/promises';
+import { WebSocketServer, type WebSocket } from 'ws';
+import { testDataDir } from './test-data.ts';
+
+const peer = new WebSocketServer({host:'127.0.0.1',port:0});
+await once(peer,'listening');
+const port = (peer.address() as {port:number}).port;
+const token = 'synthetic-operator-token-0123456789abcdef';
+process.env = {
+  DATA_DIR:testDataDir(), MCP_TOKEN:token, MCP_LISTEN_PORT:'0', ALLOWED_EXTENSIONS:'1001',
+  MOCK_GROK_URL:'ws://127.0.0.1:'+port+'/v1/realtime', OUTBOUND_GREET_WAIT_MS:'0',
+  GROK_TOOL_FORMAT:'nested', GROK_LANGUAGE_HINT:'en-US', XAI_API_KEY:'synthetic-xai',
+};
+const { config, parseConfig } = await import('../src/config.ts');
+const { saveSettings, editProfile, reloadPreferences } = await import('../src/admin/settings.ts');
+const { resolveSpeech } = await import('../src/profiles.ts');
+const { database, closeStore } = await import('../src/store.ts');
+const { voiceProvider } = await import('../src/voice-provider.ts');
+const { CallManager } = await import('../src/calls.ts');
+const { startMcp } = await import('../src/mcp.ts');
+const model = 'gpt-realtime-2.1-mini';
+const key = 'synthetic-openai';
+assert.equal(parseConfig({}).voiceProvider,'xai');
+assert.throws(()=>saveSettings({VOICE_PROVIDER:'openai',GROK_MODE:'live'}),/OPENAI_API_KEY/);
+assert.throws(()=>saveSettings({VOICE_PROVIDER:'openai',OPENAI_REALTIME_VOICE:'eve'}),/OpenAI voice/);
+const view = saveSettings({VOICE_PROVIDER:'openai',GROK_MODE:'live',OPENAI_API_KEY:key});
+assert(!JSON.stringify(view).includes(key));
+closeStore();
+database();
+assert.equal(config.model,model);
+assert.equal(config.voice,'marin');
+assert.equal(config.openaiKey,key);
+assert(!database().prepare("SELECT key FROM settings WHERE key='OPENAI_API_KEY'").get());
+const provider = voiceProvider();
+const stub = provider.create('test');
+const connections:string[][] = [];
+stub.connect = async (url,secret)=>{ connections.push([url,secret]); };
+await provider.connect(stub,{...config,liveUrl:'wss://example.invalid'});
+assert.deepEqual(connections,[['wss://api.openai.com/v1/realtime?model='+model,key]]);
+assert.throws(()=>provider.connect(stub,{...config,openaiKey:''}),/OPENAI_API_KEY/);
+const grok = parseConfig({GROK_MODE:'live',XAI_API_KEY:'synthetic-xai'});
+await voiceProvider(grok).connect(stub,grok);
+assert.deepEqual(connections[1],['wss://api.x.ai/v1/realtime?model=grok-voice-latest','synthetic-xai']);
+assert.throws(()=>voiceProvider(grok).connect(stub,{...grok,liveUrl:'wss://api.openai.com/v1/realtime'}),/endpoint/);
+
+const account = {name:'Separate',adapter:'openai',mode:'live',key:'synthetic-profile',minute:0,item:0};
+const saved = editProfile({action:'saveProfile',collection:'accounts',values:account});
+assert(!JSON.stringify(saved).includes(account.key));
+const providerId = saved.library.accounts[0].id;
+const preset = {name:'Studio',providerId,model,voice:'cedar',hint:'en',interrupt:true,delay:0};
+assert.throws(()=>editProfile({action:'saveProfile',collection:'presets',values:{...preset,voice:'eve'}}),/OpenAI voice/);
+const presetId = editProfile({action:'saveProfile',collection:'presets',values:preset}).library.presets[0].id;
+const assistant = {name:'Desk',presetId,agentId:'',recipientId:'',inbound:'en',outbound:'en',languages:[],
+  shared:false,enabled:true,disclosure:false,incomingText:'',outgoingText:'',greetings:[],
+  standing:'',operator:'',background:'',owner:'',answering:''};
+const profile = editProfile({action:'saveProfile',collection:'profiles',values:assistant}).library.profiles[0];
+const speech = resolveSpeech(undefined,profile.id)!;
+assert.equal(speech.openaiKey,account.key);
+assert.equal(speech.xaiKey,'');
+await voiceProvider(speech).connect(stub,speech);
+assert.equal(connections[2][1],account.key);
+
+saveSettings({GROK_MODE:'mock',DISCLOSURE_GREETING:'true'});
+reloadPreferences();
+let originated = 0, disconnected = false;
+class FakeAri extends EventEmitter {
+  connected = true;
+  async req() { return []; }
+  async endpoint() { return {state:'online'}; }
+  async originate() { originated++; }
+  async hangup() { disconnected = true; }
+  async createBridge() { return {id:'bridge'}; }
+  async addToBridge() {}
+  async externalMediaWs() {}
+  async destroyBridge() {}
+}
+const ari = new FakeAri();
+const calls = new CallManager(ari as any);
+const server = startMcp(calls,ari as any);
+await once(server,'listening');
+async function tool(name:string,args:object={}) {
+  const url = 'http://127.0.0.1:'+(server.address() as {port:number}).port+'/mcp';
+  const res = await fetch(url,{method:'POST',headers:{connection:'close',authorization:'Bearer '+token,accept:'application/json, text/event-stream',
+    'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:args}})});
+  const body:any = await res.json();
+  assert(!JSON.stringify(body).includes(key));
+  return body.result.content[0].text;
+}
+async function until(condition:()=>boolean) {
+  for (let i=0;i<200;i++) { if (condition()) return; await wait(10); }
+  assert.fail('Timed out waiting for synthetic event');
+}
+const sent:any[] = [];
+let socket:WebSocket;
+peer.on('connection',(ws,req)=>{
+  socket=ws;
+  assert.equal(req.headers.authorization,'Bearer mock-key');
+  assert.equal(req.url,'/v1/realtime?model='+model);
+  ws.on('message',raw=>sent.push(JSON.parse(raw.toString())));
+});
+const send = (event:object)=>socket.send(JSON.stringify(event));
+try {
+  assert.equal(JSON.parse(await tool('get_system_status')).voice_provider,'openai');
+  const dial = {destination:'1001',objective:'Synthetic call',confirm:true};
+  assert.match(await tool('make_call',dial),/scripted disclosure/);
+  assert.equal(originated,0);
+  const inbound = {type:'StasisStart',args:['inbound','1001','internal'],channel:{id:'in',dialplan:{exten:'1002'}}};
+  ari.emit('event',inbound);
+  await until(()=>disconnected);
+  disconnected = false;
+  saveSettings({DISCLOSURE_GREETING:'false',VOICEMAIL_MODE:'always'});
+  reloadPreferences();
+  ari.emit('event',inbound);
+  await until(()=>disconnected);
+  disconnected = false;
+  saveSettings({VOICEMAIL_MODE:'off'});
+  reloadPreferences();
+  assert.match(await tool('make_call',{...dial,outbound_voicemail:{name:'Desk',reason:'Test'}}),/outbound voicemail/);
+  assert.equal(originated,0);
+  saveSettings({VOICE_GREETINGS:JSON.stringify([{id:'welcome',language:'en',direction:'outbound',text:'Hello'}])});
+  reloadPreferences();
+  assert.match(await tool('make_call',dial),/saved greetings/);
+  assert.equal(originated,0);
+  saveSettings({VOICE_GREETINGS:'[]'});
+  reloadPreferences();
+  const {call_id} = JSON.parse(await tool('make_call',dial));
+  assert.equal(originated,1);
+  ari.emit('event',{type:'StasisStart',args:['outbound',call_id],channel:{id:'out-'+call_id}});
+  const audio = Buffer.alloc(160,255);
+  let played = false, flushed = false;
+  const media = Object.assign(new EventEmitter(),{callId:call_id,command(){},close(){},
+    flush(){flushed=true;},sendAudio(buf:Buffer){played=buf.equals(audio);}});
+  calls.attachMedia(media as any);
+  media.emit('start');
+  await until(()=>sent.length>0);
+  assert.equal(sent.length,1);
+  const {session} = sent[0];
+  assert.equal(session.type,'realtime');
+  assert.equal(session.audio.output.voice,'marin');
+  assert.equal(session.audio.output.format.type,'audio/pcmu');
+  assert.equal(session.audio.input.format.type,'audio/pcmu');
+  assert.equal(session.audio.input.turn_detection.interrupt_response,true);
+  assert.equal(session.audio.input.transcription.model,'gpt-transcribe');
+  assert.equal(session.audio.input.transcription.language,'en');
+  assert(session.tools.some((t:any)=>t.name==='ask_operator'));
+  media.emit('audio',audio);
+  send({type:'session.updated'});
+  await until(()=>sent.some(e=>e.type==='input_audio_buffer.append'));
+  assert.equal(sent.find(e=>e.type==='input_audio_buffer.append').audio,audio.toString('base64'));
+  assert(sent.some(e=>e.type==='response.create'));
+  assert.match(await tool('say',{call_id,text:'Test'}),/requires xAI/);
+  send({type:'response.created'});
+  send({type:'response.output_audio.delta',delta:audio.toString('base64'),item_id:'audio'});
+  send({type:'input_audio_buffer.speech_started'});
+  send({type:'conversation.item.input_audio_transcription.completed',transcript:'Synthetic turn'});
+  const fn = {name:'ask_operator',call_id:'ask',arguments:'{"question":"Test?"}'};
+  send({type:'response.function_call_arguments.done',...fn});
+  send({type:'response.done',response:{status:'cancelled'}});
+  await until(()=>sent.some(e=>e.type==='conversation.item.truncate'));
+  assert(played && flushed);
+  assert.equal(calls.pendingQuestions().length,0);
+  send({type:'input_audio_buffer.speech_stopped'});
+  send({type:'response.done',response:{status:'completed',output:[{type:'function_call',status:'completed',...fn}]}});
+  await until(()=>sent.some(e=>e.item?.type==='function_call_output' && e.item.call_id==='ask'));
+  assert.equal(calls.pendingQuestions().length,1);
+  assert.equal(sent.filter(e=>e.type==='response.cancel').length,0);
+  assert.equal(sent.filter(e=>e.item?.type==='force_message').length,0);
+  assert(calls.get(call_id)?.transcript.some(t=>t.text==='Synthetic turn'));
+  assert.equal(calls.get(call_id)?.estimatedCostUsd,null);
+  assert.equal(database().prepare('SELECT count(*) AS n FROM call_costs WHERE call_id=?').get(call_id)?.n,0);
+  send({type:'error',error:{message:key}});
+  await until(()=>disconnected);
+  assert.equal(calls.get(call_id)?.endReason,'ai_disconnected');
+  assert(!JSON.stringify(calls.get(call_id)).includes(key));
+} finally {
+  await calls.shutdown();
+  server.close();
+  for (const client of peer.clients) client.terminate();
+  peer.close();
+  closeStore();
+}
+console.log('PASS OpenAI settings, account isolation, authenticated MCP, PCMU, tools, interruption and disconnect');
