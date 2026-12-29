@@ -1,9 +1,13 @@
 # Agent install guide
 
-Start with the [native installer](docs/installation.md) for Mac, Windows or Linux when the
-selected release includes packages. Use the [source instructions](#source-installation) for a
-development checkout or a source-only release. Follow one path. The manager handles storage and containers
-for native installations.
+This guide is for the `johnsonjsyuen/voice-call-mcp` fork on `development`. Use the
+[source installation](#source-installation) to get the fork's OpenAI Realtime and scripted-speech changes.
+Upstream installers and release channels do not install this fork. Use a native installer only if you
+have a verified package built from the intended fork revision and its update channel also targets the fork.
+
+Already running Voice Call MCP? Read [Upgrade an existing installation](#upgrade-an-existing-installation)
+before running setup. The local Cohere/Kokoro conversation mode is a separate branch and is not part of
+this guide.
 
 ## Rules for the agent
 
@@ -21,8 +25,9 @@ for native installations.
 1. Check for an existing installation first. For a migration, plan to stop the source when idle
    and choose **Restore existing data** during setup instead of starting fresh. Keep the original intact. A checkout import requires
    a new dashboard password and fresh MCP tokens.
-2. Match the operating system and CPU to a [release package](docs/installation.md#download).
-   [Verify the download](docs/distribution.md#verify-downloaded-files). Open Voice Call MCP
+2. Match the operating system and CPU to a verified package built for this fork.
+   Follow the [download verification process](docs/distribution.md#verify-downloaded-files) with the
+   correct signing key. If no suitable fork package exists, stop and use the source installation. Open Voice Call MCP
    as the user who runs the local container engine. Reuse a running engine or follow setup to
    start or install one with the user’s approval.
 3. For a fresh setup, choose **Install Voice Call MCP**. Let the user set their password in the
@@ -36,9 +41,8 @@ for native installations.
    and choose **Apply configuration** when idle. Let the user register the phone using
    **Connection details**. Verify reachability in **Overview** and run **Test internal audio**
    on the managed server.
-6. For live voice, have the user review provider costs, enter their API key under **Voice providers**
-   and choose live mode. Review the assistant’s voice, disclosure and instructions under
-   **Assistant settings**. Apply pending changes when idle.
+6. Follow [Choose a live voice provider](#4-choose-a-live-voice-provider). Review the assistant’s
+   voice, disclosure and instructions under **Assistant settings**. Apply pending changes when idle.
 7. For MCP access, use **Settings → Agent connections → Shared MCP settings** to locate the endpoint.
    Use that address for the [operator connection](#connect-the-operator). Keep the endpoint private.
    Add outside lines only when requested. Check [gateway permissions](docs/dashboard.md#configuration)
@@ -52,7 +56,15 @@ The Compose and rollback commands below apply only to a source checkout.
 
 ### 0. Check prerequisites
 
-These steps assume one Linux host. For macOS or Windows use [Docker Desktop setup](docs/desktop.md) instead.
+These steps assume one Linux host. For macOS or Windows, see [Docker Desktop setup](docs/desktop.md)
+for platform-specific networking and Compose options, but use the fork checkout below instead of
+the upstream clone shown there.
+
+For a fresh staging install, use a disposable VM or a dedicated test host with its own PBX,
+credentials and data. The stock Compose file uses host networking and fixed container names;
+a fresh checkout or a different Compose project name does not isolate an existing installation.
+Verify port bindings and the ARI target before registering softphones. Do not replace a live
+gateway registration to run a test.
 
 ```bash
 uname -s                                   # must be Linux
@@ -74,10 +86,12 @@ Ask the user:
 
 Use the non-root Linux account that will own the private data and run Compose.
 
-Use the checkout containing this guide. For a new installation, clone the official repository.
+Use the checkout containing this guide. For a new installation, clone the fork and verify the
+revision you intend to test.
 
 ```bash
-git clone --branch main https://github.com/ByronTudhope/voice-call-mcp.git && cd voice-call-mcp
+git clone --branch development https://github.com/johnsonjsyuen/voice-call-mcp.git && cd voice-call-mcp
+git rev-parse HEAD
 ```
 
 Run the setup script from the repository root.
@@ -98,8 +112,9 @@ set_env HOME_COUNTRY_CODE 44
 set_env AST_CONTAINER ''     # Asterisk container name, if any
 ```
 
-Keep `GROK_MODE=mock` and webhooks disabled through step 3. The user enters the xAI key in step 4.
-The key helper immediately enables live mode. The user enters optional Siperb values directly in `.env`.
+Keep `VOICE_PROVIDER=xai`, `GROK_MODE=mock`, `ENABLE_REAL_WORLD_DIALLING=false` and webhooks
+disabled through step 3. Mock voice alone does not prevent real dialling. Do not connect a live
+gateway during these checks. The user enters optional Siperb values directly in `.env`.
 
 ### 2. Render and install the Asterisk config
 
@@ -138,11 +153,36 @@ administrator password. Check that the health response reports `ari: true`.
 Ask the user to register a softphone as `1001` ([docs/devices.md](docs/devices.md#softphones)) and read the
 password from `.env` themselves. They dial `600` (echo) and `1002` (agent, tones in mock mode).
 
-### 4. Go live
+### 4. Choose a live voice provider
 
-After confirming provider costs and getting approval, have the user run `./scripts/set-xai-key.sh`.
-Check the connection mode under **Voice providers**. Stop the mock service once live with
-`docker compose --profile mock stop mock-grok`.
+Changing from Test to Live enables the selected provider's real API; it does not require you to
+enable external dialling. Before leaving mock mode, review provider costs and confirm with the user.
+
+- **OpenAI Realtime:** In **Settings → Voice providers → Edit account**, select **OpenAI Realtime**.
+  Have the user enter an OpenAI Platform project key in the OpenAI field, choose **Live**, and
+  apply when idle. The default is `gpt-realtime-2.1-mini`. Skip `set-xai-key.sh`. For an
+  environment-managed source install, set `VOICE_PROVIDER=openai` and `GROK_MODE=live`; the
+  user enters `OPENAI_API_KEY` privately. Recreate the bridge to load the new environment.
+  Dashboard-managed settings and selected saved voice presets can override shared settings.
+- **Grok Voice:** Choose xAI and enter an xAI API key privately. Use `./scripts/set-xai-key.sh`
+  only on stock Linux Compose with environment-managed settings and effective `VOICE_PROVIDER=xai`.
+  It sets the key and live mode and force-recreates the bridge using plain Compose; it does not
+  select xAI. With dashboard-managed settings, use the dashboard. With a custom or Desktop Compose
+  deployment, retain its existing files, options and provider configuration when recreating the bridge.
+
+For **OpenAI scripted disclosure, saved greetings, operator `say` or voicemail**, follow the
+[local Kokoro setup](docs/configuration.md#local-scripted-speech-for-openai) first. Start it in the
+same loopback namespace as the bridge, set `KOKORO_PORT`, and recreate the bridge. To test a scripted
+disclosure, enable **Announce AI and transcription** on the selected saved assistant. If the call
+does not use a saved assistant, set `DISCLOSURE_GREETING=on` in the effective shared settings.
+Setting the port does not enable disclosure. The bridge does not install Kokoro or fall back to
+cloud TTS. Keep the companion private.
+
+Check the shared provider and mode under **Voice providers** or with MCP `get_system_status`.
+For an assistant using a saved voice preset, also check that preset's account and effective mode;
+the MCP status reports the shared configuration, not the preset.
+On a source install, stop the mock service with `docker compose --profile mock stop mock-grok`
+once Live is active and no mock tests use it.
 
 ### 5. Connect the operator agent
 
@@ -187,6 +227,17 @@ sudo tailscale serve --https=8443 off                 # if you published MCP
 ```
 
 Then remove the MCP connector from the agent. `.env` and `data/` stay in the repo folder until the user deletes them.
+
+## Upgrade an existing installation
+
+Do not repeat the fresh PBX setup just to change the bridge or voice provider. Identify the existing
+checkout, Compose service and overrides. Back up its private configuration and data without printing
+secrets. Keep the previous revision or image and its settings as the rollback path. Confirm the
+bridge is idle before rebuilding or recreating it from the intended fork revision. Retain storage,
+PBX configuration, SIP registrations and MCP credentials. Apply [the provider settings](#4-choose-a-live-voice-provider)
+to the existing bridge and verify status without placing a call. If moving from a packaged install
+to source, plan the data migration and cutover explicitly rather than starting stock Compose next
+to the existing stack.
 
 ## Connect the operator
 
