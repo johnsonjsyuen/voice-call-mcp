@@ -52,8 +52,8 @@ function buildServer(calls: CallManager, ari: Ari, disconnected: AbortSignal, al
   const humanHandoffs = config.handoffAllowedModes.filter(mode => mode !== 'monitored');
 
   if (allowed('calls:place')) s.registerTool('make_call', {
-    title: 'Place a phone call with the Grok voice agent',
-    description: `Dial a destination and let the Grok voice agent hold the conversation. ONLY local test extensions in the allowlist (${config.allowedExtensions.join(', ')}) can be called; real-world numbers are ${realWorldEnabled() ? `ENABLED subject to gateway country rules: pass the number in full E.164 with a leading + (e.g. +14155550123), still only with confirm=true; malformed and premium-rate numbers are refused` : 'disabled'}. Get explicit user approval for this specific call first, then pass confirm=true. Returns a call_id. Then loop wait_for_question(call_id, since_seq) to receive the agent's questions within ~100 ms and answer_question immediately.`,
+    title: 'Place a phone call with the configured voice agent',
+    description: `Dial a destination and let the configured voice agent hold the conversation. ONLY local test extensions in the allowlist (${config.allowedExtensions.join(', ')}) can be called; real-world numbers are ${realWorldEnabled() ? `ENABLED subject to gateway country rules: pass the number in full E.164 with a leading + (e.g. +14155550123), still only with confirm=true; malformed and premium-rate numbers are refused` : 'disabled'}. Get explicit user approval for this specific call first, then pass confirm=true. Returns a call_id. Then loop wait_for_question(call_id, since_seq) to receive the agent's questions within ~100 ms and answer_question immediately.`,
     inputSchema: {
       destination: z.string().describe('Local extension ("1001") or, real-world numbers in full E.164 with a leading +, e.g. "+14155550123"'),
       objective: z.string().describe('What the call should achieve'),
@@ -72,12 +72,12 @@ function buildServer(calls: CallManager, ari: Ari, disconnected: AbortSignal, al
         name: z.string().trim().min(1).max(64),
         reason: z.string().trim().min(1).max(180),
         callback_number: z.string().optional(),
-      }).optional().describe('Opt in to leaving an approved name and brief reason after a confirmed recording cue. Enable a callback task. Omit callback_number to use the selected line’s number.'),
+      }).optional().describe('Requires an xAI voice profile. Opt in to leaving an approved name and brief reason after a confirmed recording cue. Enable a callback task. Omit callback_number to use the selected line’s number.'),
       handoff: z.enum(['off', ...config.handoffAllowedModes]).optional().describe(transfersEnabled()
         ? `How the voice agent may put the call through to ${config.ownerName} (extension ${config.handoffTarget}). Default "${outboundHandoffDefault()}". "off" disables handoff for the voice agent. ${allowedHandoffs} If the owner doesn't answer, the agent takes a message.`
         : 'Transfers are disabled. Omit this argument or use "off".'),
       handoff_on_human: (humanHandoffs.length ? z.enum(humanHandoffs) : z.never()).optional()
-        .describe('Ring the owner once only after a likely person answers. Use warm for a private brief or cold to connect directly.'),
+        .describe('Requires an xAI voice profile. Ring the owner once only after a likely person answers. Use warm for a private brief or cold to connect directly.'),
       menu_choices: z.array(z.string().trim().regex(MENU_LABEL)).min(1).max(3).optional()
         .describe('With handoff_on_human, navigate announced department or language labels in order, e.g. ["English", "reservations"]. Never use for payments, confirmations or account credentials.'),
       confirm: z.boolean().describe('Must be true, and only after the user approved this call'),
@@ -89,7 +89,7 @@ function buildServer(calls: CallManager, ari: Ari, disconnected: AbortSignal, al
       handoffOnHuman: a.handoff_on_human, menuChoices: a.menu_choices,
       profileId: a.profile_id, agentId,
     });
-    return { call_id: r.id, callback_task_id: r.callbackTaskId, status: r.status, gateway: r.gateway, gateway_reason: r.gatewayReason, carrier_rate: r.carrierRate && { currency: r.carrierRate.currency, prefix: r.carrierRate.prefix, per_minute: r.carrierRate.perMinute }, mode: r.mode, language: r.language, handoff_mode: r.handoffMode, handoff_on_human: r.humanHandoffMode, note: r.mode === 'mock' ? 'GROK_MODE=mock: the voice is the local mock, not Grok.' : undefined };
+    return { call_id: r.id, callback_task_id: r.callbackTaskId, status: r.status, gateway: r.gateway, gateway_reason: r.gatewayReason, carrier_rate: r.carrierRate && { currency: r.carrierRate.currency, prefix: r.carrierRate.prefix, per_minute: r.carrierRate.perMinute }, mode: r.mode, language: r.language, handoff_mode: r.handoffMode, handoff_on_human: r.humanHandoffMode, note: r.mode === 'mock' ? 'GROK_MODE=mock: using local mock audio.' : undefined };
   }));
 
   if (allowed('callbacks:read')) s.registerTool('list_callbacks', {
@@ -180,7 +180,7 @@ function buildServer(calls: CallManager, ari: Ari, disconnected: AbortSignal, al
 
   if (allowed('calls:control')) s.registerTool('say', {
     title: 'Make the voice agent say exact words',
-    description: `Make the voice agent speak exactly the given text on an answered call, word for word (text-to-speech of the literal string, no model rewrite). Use when wording matters (a number, a name, a confirmation, a correction); for steering her behaviour use update_call_context instead. By default she finishes what she is saying first; interrupt=true cuts her off at once. The line is recorded in the transcript as an operator entry. Not available while a handoff to ${config.ownerName} is in progress.`,
+    description: `Requires an xAI voice profile. Make the voice agent speak exactly the given text on an answered call, word for word (text-to-speech of the literal string, no model rewrite). Use when wording matters (a number, a name, a confirmation, a correction); for steering her behaviour use update_call_context instead. By default she finishes what she is saying first; interrupt=true cuts her off at once. The line is recorded in the transcript as an operator entry. Not available while a handoff to ${config.ownerName} is in progress.`,
     inputSchema: {
       call_id: z.string(),
       text: z.string().describe('Exact words to speak, max 1000 characters'),
@@ -284,7 +284,7 @@ function buildServer(calls: CallManager, ari: Ari, disconnected: AbortSignal, al
         && config.mockUrl === 'ws://127.0.0.1:8091/v1/realtime'
         && !config.system && !config.callWebhookUrl && !config.androidGwEnabled && !config.realWorldDialling
         && config.handoffDefaultMode === 'off' && config.handoffInboundMode === 'off',
-      ari_connected: ari.connected, voice_mode: config.mode, model: config.model, live_key_present: !!config.xaiKey, agent_name: config.agentName, disclosure_greeting: config.disclosureGreeting,
+      ari_connected: ari.connected, voice_mode: config.mode, model: config.model, voice_provider: config.voiceProvider, live_key_present: !!(config.voiceProvider==='openai' ? config.openaiKey : config.xaiKey), agent_name: config.agentName, disclosure_greeting: config.disclosureGreeting,
       allowed_extensions: config.allowedExtensions, real_world_dialling: realWorldEnabled(), real_world_gate: 'make_call confirm=true; E.164 only; premium ranges and gateway country rules enforced', extension_1001_state: ext1001,
       extensions: config.system?.extensions.map(e=>({ number:e.number, name:e.name })),
       maintenance_locked: maintenanceLocked(),

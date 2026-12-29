@@ -1,5 +1,5 @@
 import { loadPhoneSettings, voicemailExtension } from './system-store.ts';
-import { isVoiceProvider } from './voice-catalog.ts';
+import { isVoiceProvider, openaiEndpoint, voiceCatalog, validateOpenAI } from './voice-catalog.ts';
 import { readSchedule } from './schedules.ts';
 import { installedSystem, managedGateways, type PhoneSystem } from './phone-system.ts';
 import { readGateways } from './gateways.ts';
@@ -12,7 +12,7 @@ export const settingKeys = new Set([
   'PBX_TYPE', 'GROK_MODE', 'VOICEMAIL_ENABLED', 'VOICE_PROVIDER', 'DASHBOARD_DATE_FORMAT', 'VOICEMAIL_MODE', 'HANDOFF_TARGET', 'LIVE_LISTEN_TAKEOVER_KEY',
   'MCP_ANDROID_CALLBACK_NUMBER', 'MCP_LANDLINE_CALLBACK_NUMBER',
   'MCP_ANDROID_RATES', 'MCP_LANDLINE_RATES', 'MCP_CARRIER_CURRENCY',
-  'INBOUND_SCHEDULE', 'GROK_MODEL', 'GROK_VOICE', 'GROK_LANGUAGE_HINT', 'GROK_TOOL_FORMAT', 'OUTBOUND_GREET_WAIT_MS',
+  'INBOUND_SCHEDULE', 'OPENAI_REALTIME_MODEL', 'OPENAI_REALTIME_VOICE', 'GROK_MODEL', 'GROK_VOICE', 'GROK_LANGUAGE_HINT', 'GROK_TOOL_FORMAT', 'OUTBOUND_GREET_WAIT_MS',
   'BARGE_IN_SEND_CANCEL', 'OWNER_NAME', 'AGENT_NAME', 'OWNER_TIMEZONE', 'AI_CALLER_ID_NAME', 'AI_CALLER_ID_NUM',
   'DISCLOSURE_GREETING', 'DISCLOSURE_TEXT', 'INBOUND_DISCLOSURE_TEXT', 'DEFAULT_CALL_SECONDS',
   'MAX_CALL_SECONDS', 'RING_TIMEOUT_SECONDS', 'INBOUND_ANSWER_DELAY_MS', 'VOICEMAIL_GREETING',
@@ -61,11 +61,12 @@ export const parseConfig = (env: NodeJS.ProcessEnv, system:PhoneSystem | undefin
   dateFormat: str(env.DASHBOARD_DATE_FORMAT, 'browser'),
   voiceProvider:str(env.VOICE_PROVIDER,'xai'),
   mode: (str(env.GROK_MODE, 'mock').toLowerCase() === 'live' ? 'live' : 'mock') as 'live' | 'mock',
+  openaiKey: env.OPENAI_API_KEY ?? '',
   xaiKey: env.XAI_API_KEY ?? '',
-  liveUrl: str(env.XAI_REALTIME_URL, 'wss://api.x.ai/v1/realtime'),
+  liveUrl: env.VOICE_PROVIDER==='openai' ? openaiEndpoint : str(env.XAI_REALTIME_URL, 'wss://api.x.ai/v1/realtime'),
   mockUrl: str(env.MOCK_GROK_URL, 'ws://127.0.0.1:8091/v1/realtime'),
-  model: str(env.GROK_MODEL, 'grok-voice-latest'),
-  voice: str(env.GROK_VOICE, 'eve'),
+  model: env.VOICE_PROVIDER==='openai' ? str(env.OPENAI_REALTIME_MODEL,voiceCatalog.openai.model) : str(env.GROK_MODEL,voiceCatalog.xai.model),
+  voice: env.VOICE_PROVIDER==='openai' ? str(env.OPENAI_REALTIME_VOICE,voiceCatalog.openai.voice) : str(env.GROK_VOICE,voiceCatalog.xai.voice),
   outboundGreetWaitMs: Number(env.OUTBOUND_GREET_WAIT_MS ?? 2500),
   languageHint: str(env.GROK_LANGUAGE_HINT, 'en'),
   languages: languagePolicy(env),
@@ -169,8 +170,9 @@ export function loadedPreference(key: string): string | undefined {
   return settingKeys.has(key) ? env[key] : undefined;
 }
 
-export function applySettings(saved: Record<string, string>, managed: string[] = [], voiceKey?:string): void {
+export function applySettings(saved: Record<string, string>, managed: string[] = [], voiceKey?:string, openaiKey?:string): void {
   const effective = { ...process.env };
+  if (openaiKey !== undefined) effective.OPENAI_API_KEY = openaiKey;
   if (voiceKey !== undefined) effective.XAI_API_KEY = voiceKey;
   for (const [key, value] of Object.entries(saved)) {
     if (!settingKeys.has(key)) throw new Error('Unsupported stored setting');
@@ -203,6 +205,7 @@ export function validateConfig(values = env, current = config, draft = false): v
   const env = values, config = current;
   if (env.PBX_TYPE && env.PBX_TYPE !== 'asterisk') throw new Error('Choose a supported phone server.');
   if (!isVoiceProvider(config.voiceProvider)) throw new Error('Choose an installed voice provider.');
+  if (config.voiceProvider==='openai') validateOpenAI(config.model,config.voice);
   if (requestedHandoffModes(env)?.some(mode => !TRANSFER_MODES.some(valid => valid === mode))) {
     throw new Error('Invalid HANDOFF_ALLOWED_MODES: use warm, cold, monitored, or off by itself');
   }

@@ -84,9 +84,10 @@ function choicesFor(f,settings) {
   if (key === 'OWNER_TIMEZONE') return include(include(Intl.supportedValuesOf('timeZone')
     .map(t=>[t,t.replaceAll('_',' ')]),'UTC'),value);
   if (key === 'GROK_VOICE') {
-    const presets = settings.voiceProviders.find(p=>p.id===get(settings,'VOICE_PROVIDER'))?.voices ?? ['eve'];
+    const presets = settings.voiceProviders.find(p=>p.id==='xai')?.voices ?? ['eve'];
     return [...presets.map(id=>[id,human(id)]),['', 'Custom voice…']];
   }
+  if (key === 'OPENAI_REALTIME_VOICE') return settings.voiceProviders.find(p=>p.id==='openai').voices.map(id=>[id,human(id)]);
   if (key === 'VOICE_PROVIDER') return settings.voiceProviders.map(p=>[p.id,p.name]);
   if (key === 'MCP_CARRIER_CURRENCY') return Intl.supportedValuesOf('currency').map(t=>[t,t]);
   if (key.endsWith('_VOICE_LANGUAGE') || key === 'GROK_LANGUAGE_HINT') return languageOptions(value);
@@ -151,7 +152,7 @@ function field(f,settings) {
       'Set a password' : key.endsWith('_URL') ? 'Built-in address' : 'Not set';
     if (key === 'DASHBOARD_PASSWORD' && get(settings,'DASHBOARD_ORIGIN')) hint = 'Use 16 or more characters with an HTTPS proxy.';
     control = html`<input name="${key}" type="${key.endsWith('_URL')?'url':'password'}" placeholder="${placeholder}" autocomplete="new-password">
-      ${f.configured && key === 'XAI_API_KEY' ? check('Remove saved key','clear_' + key,false) : ''}`;
+      ${f.configured && key.endsWith('_API_KEY') ? check('Remove saved key','clear_' + key,false) : ''}`;
   } else {
     const numeric = /(_PORT|_CHARS|^MAX_CONCURRENT_CALLS)$|^COST_/.test(key);
     const placeholder = key === 'AI_CALLER_ID_NAME' ? get(settings,'AGENT_NAME') : key === 'OWNER_NAME' ? 'Your name' : '';
@@ -275,7 +276,7 @@ function assistantForm(settings, search) {
       ${render('AGENT_NAME')}${render('AI_CALLER_ID_NAME')}
     </section>
     <section class="panel"><div class="panelhead"><h2>Voice &amp; languages</h2>${link('Voice providers','section','accounts')}</div>
-      ${['GROK_VOICE','INBOUND_VOICE_LANGUAGE','OUTBOUND_VOICE_LANGUAGE','VOICE_LANGUAGES'].map(render)}
+      ${['GROK_VOICE','OPENAI_REALTIME_VOICE','INBOUND_VOICE_LANGUAGE','OUTBOUND_VOICE_LANGUAGE','VOICE_LANGUAGES'].map(render)}
       <details class="advanced" ${search && advanced.some(key=>match(key,search))?'open':''}><summary>Advanced</summary>${advanced.map(render)}</details>
     </section>
     <section class="panel"><div class="panelhead"><h2>Greetings</h2></div>${render('VOICE_GREETINGS')}</section>
@@ -303,6 +304,7 @@ export function settingsForm(settings, section, search = '') {
     ${section==='provider' && settings.fields.some(f=>f.deployment && ['GROK_MODE','XAI_API_KEY'].includes(f.key)) ?
       html`<div class="line"><span>Saved voice changes</span>${button('Use for new calls','saveVoice')}</div>`:''}
     ${managed && section==='clients' ? html`<div class="line wrap"><strong>MCP endpoint</strong><span class="endpoint">${settings.mcpUrl}</span></div>` : ''}
+    ${section==='provider' ? html`<p class="notice">OpenAI uses token billing. Scripted disclosures, saved greetings, verbatim speech, voicemail and handoff on human answer require xAI.</p>` : ''}
     ${render(main)}
     ${advanced ? html`<details class="advanced" ${advancedOpen ? 'open' : ''}><summary>Advanced</summary>${render(advanced)}</details>` : ''}
     <div class="savebar"><span class="error" role="alert"></span><button class="primary" disabled>Save changes</button></div>

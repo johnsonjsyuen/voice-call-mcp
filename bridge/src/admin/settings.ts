@@ -5,7 +5,7 @@ import { countryRegions } from '../gateways.ts';
 import { hasManager } from './manager.ts';
 import { missingRule, phoneSettings, unlinkedRoutes } from '../system-store.ts';
 import { readPlan } from '../schedules.ts';
-import { voiceProviders } from '../voice-catalog.ts';
+import { voiceCatalog, voiceProviders } from '../voice-catalog.ts';
 import { publicEquipment, equipment, editEquipment, discardEquipment } from './equipment.ts';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -23,6 +23,7 @@ const builtIn = parseConfig({});
 const defaults: Record<string, string> = {
   COMPOSE_PROJECT_NAME: 'mcp-voice-calls', DASHBOARD_PORT: '8789',
   UPDATE_TRACK: 'stable', MEDIA_LISTEN_HOST: '127.0.0.1', MEDIA_PORT: '9099',
+  OPENAI_REALTIME_MODEL:voiceCatalog.openai.model, OPENAI_REALTIME_VOICE:voiceCatalog.openai.voice,
   GROK_MODEL: 'grok-voice-latest', GROK_VOICE: 'eve', GROK_LANGUAGE_HINT: 'en', OUTBOUND_GREET_WAIT_MS: '2500',
   INBOUND_VOICE_LANGUAGE: 'en', OUTBOUND_VOICE_LANGUAGE: 'en', VOICE_GREETINGS: '[]', INBOUND_SCHEDULE: '[]',
   OWNER_NAME: 'the owner', AGENT_NAME: 'Ava', OWNER_TIMEZONE: 'UTC', AI_CALLER_ID_NUM: '1002',
@@ -40,7 +41,12 @@ const defaults: Record<string, string> = {
 };
 
 const managedKeys = () => readDocument<string[]>('dashboard-keys') ?? [];
-const phoneChange = (key:string) => phoneSettings.has(key) || settingKeys.has(key) || key==='XAI_API_KEY';
+const voiceSecret = (key:string) => key==='XAI_API_KEY' || key==='OPENAI_API_KEY';
+function saveVoiceSecret(key:string,value:string) {
+  const id = key==='OPENAI_API_KEY' ? 'openai' : 'shared';
+  database().prepare('INSERT OR REPLACE INTO voice_keys.credentials VALUES (?,?,?)').run(id,id,value);
+}
+const phoneChange = (key:string) => phoneSettings.has(key) || settingKeys.has(key) || voiceSecret(key);
 export function pendingPhoneSettings(changes = pendingDraft().changes) {
   return Object.keys(changes).some(phoneChange);
 }
@@ -73,6 +79,7 @@ const undoVersion = (key:string,draft:Draft,env:NodeJS.ProcessEnv) => createHmac
 
 function effective(saved: Record<string, string>) {
   const env = { ...saved, ...process.env };
+  env.OPENAI_API_KEY = sharedVoiceKey(database(),'openai') ?? process.env.OPENAI_API_KEY;
   env.XAI_API_KEY = sharedVoiceKey(database()) ?? process.env.XAI_API_KEY;
   for (const key of managedKeys()) if (settingKeys.has(key) && key in saved) env[key] = saved[key];
   return env;
@@ -88,7 +95,7 @@ export function settingsView() {
     const { key, options } = field;
     const live = env[key] ?? (key === 'INBOUND_SCREENING' ? env.INBOUND_LANDLINE_SCREENING : undefined);
     const source = managed.includes(key) ? 'sqlite' : process.env[key] !== undefined ? 'environment' : saved[key] !== undefined ? 'sqlite' : 'default';
-    const pending = key in changes || (key==='XAI_API_KEY' ? (live??'')!==config.xaiKey : settingKeys.has(key) && live !== loadedPreference(key));
+    const pending = key in changes || (voiceSecret(key) ? (live??'')!==(key==='OPENAI_API_KEY' ? config.openaiKey : config.xaiKey) : settingKeys.has(key) && live !== loadedPreference(key));
     const raw = changes[key] ?? live ?? saved[key];
     const fallback = defaults[key] ?? (options?.[0] === 'true' ? 'false' : options?.[0] ?? '');
     let value = raw ?? fallback;
@@ -101,7 +108,7 @@ export function settingsView() {
   const apply = system.pending || pendingPhoneSettings(changes);
   const restart = system.pending || rows.some(f => f.pending);
   const pbx = system.pending || rows.some(f => f.pending && f.pbx);
-  const preferencesPending = rows.some(f => f.pending && (settingKeys.has(f.key) || f.key==='XAI_API_KEY') && !(f.key in changes));
+  const preferencesPending = rows.some(f => f.pending && (settingKeys.has(f.key) || voiceSecret(f.key)) && !(f.key in changes));
   const deploymentVersion = createHmac('sha256',undoKey).update(JSON.stringify([draft,system.revision])).digest('hex');
   const plan = readPlan(changes.INBOUND_SCHEDULE ?? env.INBOUND_SCHEDULE);
   return { firstSetup:!config.ariPassword && !config.system, fields: rows, system, plan, library:voiceLibrary(), retention:retentionPolicy(), voiceProviders, countryRegions, desktop:env.DASHBOARD_DESKTOP === 'true', apply, restart, pbx, deploymentVersion, preferences: preferencesPending };
@@ -168,8 +175,8 @@ function stageSettings(changes: Record<string, string>) {
         draft.changes[key] = value;
         draft.expected[key] ??= fingerprint(active[key]);
       }
-    } else if (key==='XAI_API_KEY') {
-      database().prepare("INSERT OR REPLACE INTO voice_keys.credentials VALUES ('shared','shared',?)").run(value);
+    } else if (voiceSecret(key)) {
+      saveVoiceSecret(key,value);
       delete draft.changes[key];
       delete draft.expected[key];
     } else if (settingKeys.has(key)) {
@@ -229,7 +236,7 @@ export function saveSettings(changes: Record<string, string>, previousSchedule?:
   if (changes.INBOUND_SCHEDULE) {
     for (const rule of readPlan(changes.INBOUND_SCHEDULE).rules) if (rule.profileId) selectedProfile(undefined,undefined,rule.profileId);
   }
-  if ('XAI_API_KEY' in changes) attachKeys(database(),config.dataDir);
+  if (Object.keys(changes).some(voiceSecret)) attachKeys(database(),config.dataDir);
   if (hasManager() && Object.keys(changes).some(key=>key.startsWith('ANDROID_GATEWAY_'))) {
     throw new Error('The installation manager sets the Android pairing address and port.');
   }
@@ -254,7 +261,7 @@ export function saveSettings(changes: Record<string, string>, previousSchedule?:
       const pending = pendingDraft().changes;
       if (pending.XAI_REALTIME_URL || changes.XAI_REALTIME_URL) throw new Error('Finish the voice service address change before replacing its credentials.');
       changes = {...Object.fromEntries(Object.entries(pending).filter(([k])=>k==='GROK_MODE' || k==='XAI_API_KEY')),...changes};
-      if ('XAI_API_KEY' in changes) attachKeys(database(),config.dataDir);
+      if (Object.keys(changes).some(voiceSecret)) attachKeys(database(),config.dataDir);
     }
     const draft = Object.keys(changes).length ? stageSettings(changes) : saveDraft(pendingDraft());
     saveInstructions?.();
@@ -320,7 +327,7 @@ function updateDraft(write: () => Draft) {
 }
 
 export function reloadPreferences() {
-  applySettings(preferences(), managedKeys(),sharedVoiceKey(database()));
+  applySettings(preferences(), managedKeys(),sharedVoiceKey(database()),sharedVoiceKey(database(),'openai'));
 }
 
 export function activatePreferences() {
@@ -346,10 +353,10 @@ export function installationSettings(overrides:NodeJS.ProcessEnv = {}, includeDr
 
 export function commitPhonePreferences(changes:Record<string,string>) {
   const managed = new Set(managedKeys());
-  if ('XAI_API_KEY' in changes) attachKeys(database(),config.dataDir);
+  if (Object.keys(changes).some(voiceSecret)) attachKeys(database(),config.dataDir);
   for (const [key,value] of Object.entries(changes)) {
-    if (key==='XAI_API_KEY') {
-      database().prepare("INSERT OR REPLACE INTO voice_keys.credentials VALUES ('shared','shared',?)").run(value);
+    if (voiceSecret(key)) {
+      saveVoiceSecret(key,value);
     } else if (settingKeys.has(key)) {
       // The schedule was validated against the new phones, not the old revision.
       database().prepare('INSERT OR REPLACE INTO settings VALUES (?,?)').run(key,value);

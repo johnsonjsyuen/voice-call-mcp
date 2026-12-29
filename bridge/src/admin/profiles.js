@@ -5,6 +5,7 @@ const titles = {accounts:'Voice providers',presets:'Voice presets'};
 const singular = {accounts:'account',presets:'preset'};
 const glyphs = {accounts:'link',presets:'activity'};
 const get = (settings,key) => settings.fields.find(f=>f.key===key)?.value;
+const defaultVoice = settings => get(settings,get(settings,'VOICE_PROVIDER')==='openai'?'OPENAI_REALTIME_VOICE':'GROK_VOICE');
 const byId = (rows,id) => rows.find(r=>r.id===id);
 const choices = rows => rows.map(r=>[r.id,r.name]);
 const lang = new Intl.DisplayNames('en',{type:'language'});
@@ -42,7 +43,7 @@ export function libraryPanel(settings,collection) {
         <small>${get(settings,'GROK_MODE')==='live'?'Live':'Test'}</small></div>
         ${button('Edit account','section','provider')}</div>
         <div class="line preset-row"><div>${link('Voice & languages','section','profiles')}
-          <small>${human(get(settings,'GROK_VOICE'))}</small></div>${button('Edit voice','section','profiles')}</div>`:''}
+          <small>${human(defaultVoice(settings))}</small></div>${button('Edit voice','section','profiles')}</div>`:''}
     ${!rows.length && collection==='presets' ? empty('No voice presets yet.') : rows.map(r=>{
       const used = dependencies(settings,collection,r.id);
       return html`<div class="line equipment-row"><div class="row"><span class="phone-icon">${icon(glyphs[collection])}</span>
@@ -61,17 +62,19 @@ function accountFields(settings,r) {
     ${select('Service','adapter',choices(settings.voiceProviders),r.adapter)}
     ${select('Connection','mode',[['mock','Test'],['live','Live']],r.mode)}
     <label>API key<input type="password" name="key" autocomplete="new-password" placeholder="${r.hasKey?'Saved · type to replace':'Required for live calls'}"></label>
-    <details><summary>Cost estimates</summary><div class="fields">
+    <details><summary>xAI cost estimates only</summary><div class="fields">
       <label>USD per minute<input type="number" step="0.000001" min="0" name="minute" value="${r.minute??0.08}" required></label>
       <label>USD per text item<input type="number" step="0.000001" min="0" name="item" value="${r.item??0.004}" required></label>
     </div></details>`;
 }
 
 function presetFields(settings,r,languages) {
-  const voices = settings.voiceProviders.flatMap(a=>a.voices.map(v=>[v,human(v)]));
+  const account = byId(settings.library.accounts,r.providerId) ?? settings.library.accounts[0];
+  const service = byId(settings.voiceProviders,account.adapter);
+  const voices = service.voices.map(v=>[v,human(v)]);
   return html`${input('Preset name','name',r.name,'text',true)}
     ${select('Voice account','providerId',choices(settings.library.accounts),r.providerId)}
-    ${select('Voice','voice',voices,r.voice||'eve')}
+    ${select('Voice','voice',voices,r.voice||service.voice)}
     ${switchRow('Set languages for this voice','setLanguages',r.languageSettings!=null || !r.id,
       'When off, the assistant uses its language settings.')}
     <div class="stack compact" id="presetLanguages" ${!r.languageSettings && r.id?'hidden':''}>
@@ -80,7 +83,7 @@ function presetFields(settings,r,languages) {
       <label>Conversation languages${multi('languages',languages,r.languageSettings?.languages||[],'Any language','Conversation languages')}</label>
     </div>
     <details><summary>Advanced</summary><div class="stack compact">
-    ${input('Model','model',r.model||'grok-voice-latest','text',true)}
+    ${input('Model','model',r.model||service.model,'text',true)}
     ${select('Speech recognition language','hint',languages,r.hint||'en')}
     ${switchRow('Stop speaking when interrupted','interrupt',r.interrupt)}
     <label>Outgoing greeting delay (seconds)<input type="number" name="delay" min="0" max="120" step="0.01" value="${r.delay??2.5}" required></label>
@@ -106,7 +109,7 @@ export function savedAssistant(settings,r,languages) {
     </section>
     <section class="panel"><div class="panelhead"><h2>Voice &amp; languages</h2>${link('Voice providers','section','accounts')}</div>
       <div class="stack padded">
-        ${select('Voice preset','presetId',[['',human(get(settings,'GROK_VOICE'))],...presetNames],r.presetId)}
+        ${select('Voice preset','presetId',[['',human(defaultVoice(settings))],...presetNames],r.presetId)}
         <small id="languageSource" hidden></small>
         <div class="stack compact" id="assistantLanguages"><div class="fields">
           ${select('Language when answering','inbound',languages,r.inbound)}
@@ -149,6 +152,12 @@ export function profileEditor(settings,token,languages) {
     <button class="primary">${id?'Save changes':'Add '+singular[collection]}</button></div>
   </form>`);
   const form = $('#library');
+  if (collection==='presets') form.elements.providerId.onchange = () => {
+    const account = byId(settings.library.accounts,form.elements.providerId.value);
+    const service = byId(settings.voiceProviders,account.adapter);
+    form.elements.model.value = service.model;
+    form.elements.voice.replaceChildren(...service.voices.map(v=>new Option(human(v),v,false,v===service.voice)));
+  };
   if (collection==='presets') form.elements.setLanguages.onchange = () => {
     $('#presetLanguages').hidden = !form.elements.setLanguages.checked;
   };

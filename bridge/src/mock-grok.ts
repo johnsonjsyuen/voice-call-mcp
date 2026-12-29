@@ -123,13 +123,15 @@ class Conn {
     }
     this.send({ type: 'response.output_audio.done', response_id: rid, item_id: itemId });
     this.send({ type: 'response.output_audio_transcript.done', response_id: rid, item_id: itemId, transcript: text });
+    const output = [];
     if (fn && !cur.cancelled) {
       const callId = id('call');
+      output.push({type:'function_call',status:'completed',name:fn.name,arguments:JSON.stringify(fn.args),call_id:callId});
       this.items.push({ type: 'function_call', name: fn.name, call_id: callId });
       log(`function call ${fn.name}`);
       this.send({ type: 'response.function_call_arguments.done', response_id: rid, item_id: id('item'), call_id: callId, name: fn.name, arguments: JSON.stringify(fn.args) });
     }
-    this.send({ type: 'response.done', response: { id: rid, object: 'realtime.response', status: cur.cancelled ? 'cancelled' : 'completed' } });
+    this.send({ type: 'response.done', response: { id: rid, object: 'realtime.response', output, status: cur.cancelled ? 'cancelled' : 'completed' } });
     if (this.current === cur) this.current = undefined;
   }
 

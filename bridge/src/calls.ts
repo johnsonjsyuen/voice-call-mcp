@@ -379,6 +379,8 @@ export class CallManager extends EventEmitter {
     if (speech?.profile.agentId && speech.profile.agentId!==p.agentId) throw new Error('This client cannot place calls as that assistant.');
     const voice = speech ?? config;
     const language = p.language === undefined ? voice.languages.defaults.outbound : voice.languages.check(p.language);
+    if (voice.voiceProvider==='openai' && (voice.disclosureGreeting || voice.greetings.length || p.outboundVoicemail || humanMode))
+      throw new Error('OpenAI Realtime does not support scripted disclosure, saved greetings, outbound voicemail or handoff_on_human. Use an xAI profile for these features.');
     const voicemail = p.outboundVoicemail && approveOutboundMessage(p.outboundVoicemail, gateway);
     if (p.greetingId !== undefined) greetingChoices(voice.greetings, 'outbound', language, p.greetingId);
     const contact = findContact(dest);
@@ -536,6 +538,7 @@ export class CallManager extends EventEmitter {
     if (!rt || rt.ended || rt.rec.status !== 'answered') throw new Error(`Call ${callId} is not answered/active.`);
     if (rt.rec.voicemail) throw new Error('This call is taking a voicemail.');
     if (rt.outboundAnswer?.active) throw new Error('The outbound answer is still being handled.');
+    if ((rt.speech ?? config).voiceProvider==='openai') throw new Error('Verbatim say requires xAI.');
     if (rt.greetingChoices) throw new Error('Wait for the opening greeting before using say.');
     const line = text.trim();
     if (!line) throw new Error('text must not be empty.');
@@ -654,8 +657,8 @@ export class CallManager extends EventEmitter {
       ai_session_seconds: Math.round(r.aiSeconds),
       text_inputs: r.textItems,
       gateway: r.gateway, gateway_reason: r.gatewayReason, carrier: carrierEstimate(r),
-      estimated_cost_usd: Number(r.estimatedCostUsd.toFixed(4)),
-      cost_basis: `${r.mode === 'mock' ? 'MOCK session, not billed. ' : ''}$${config.costPerMinute}/min of realtime session + $${config.costPerTextItem} per text input`,
+      estimated_cost_usd: r.estimatedCostUsd == null ? null : Number(r.estimatedCostUsd.toFixed(4)),
+      cost_basis: r.decision?.provider==='openai' ? (r.mode==='mock' ? 'Mock, not billed' : 'OpenAI usage billed by tokens. Estimate unavailable.') : `${r.mode === 'mock' ? 'MOCK session, not billed. ' : ''}$${config.costPerMinute}/min of realtime session + $${config.costPerTextItem} per text input`,
       barge_ins: r.bargeIns,
       session_context: r.sessionContext,
       handoff_mode: r.handoffMode, handoff: r.handoff,
@@ -691,7 +694,7 @@ export class CallManager extends EventEmitter {
     return {
       id, ...p, liveUpdates: [], mode: speech?.mode ?? config.mode, status:'queued',followUps:[],transcript:[],
       createdAt:continuation?.createdAt ?? nowIso(), ringingAt:continuation?.ringingAt, ringAttempt:continuation?.ringAttempt,
-      aiSeconds: 0, textItems: 0, bargeIns: 0, estimatedCostUsd: 0,
+      aiSeconds: 0, textItems: 0, bargeIns: 0, estimatedCostUsd: p.decision?.provider==='openai' ? null : 0,
     };
   }
 
@@ -979,6 +982,9 @@ export class CallManager extends EventEmitter {
     let speech:Speech|undefined;
     try { speech = pending?.speech ?? resolveSpeech(line?.id,profileId); }
     catch { return reject('assistant_unavailable'); }
+    const voice = speech ?? config;
+    if (voice.voiceProvider==='openai' && (voicemail || voice.disclosureGreeting || voice.greetings.length))
+      return reject('unsupported_voice_feature');
     const maxDurationSec = callDurationLimit(voicemail ? config.voicemailMaxSeconds : line?.limits?.defaultSeconds ?? config.defaultCallSeconds,
       line?.limits?.maxSeconds, config.maxCallSeconds);
     const rt = this.newRuntime({
@@ -1365,7 +1371,7 @@ export class CallManager extends EventEmitter {
   private bargeIn(rt: Runtime): void {
     const playedMs = playback.cutPlayback(rt);
     if (playedMs === undefined) return;
-    if ((rt.speech ?? config).bargeInCancel && rt.responseActive) rt.grok?.send({ type: 'response.cancel' });
+    if ((rt.speech ?? config).voiceProvider!=='openai' && (rt.speech ?? config).bargeInCancel && rt.responseActive) rt.grok?.send({ type: 'response.cancel' });
     rt.rec.bargeIns++;
     this.records.addTranscript(rt, 'event', `Caller interrupted the AI after ${Math.round(playedMs)} ms; playback flushed`);
   }
@@ -1620,7 +1626,7 @@ export class CallManager extends EventEmitter {
       catch { log('store', 'Could not update callback task. Check database access and free space.'); }
     }
     this.sendCallEnded(rt);
-    log('calls', `${rec.id} finished: ${rec.status} (${rec.endReason ?? ''}) ai=${rec.aiSeconds.toFixed(1)}s est=$${rec.estimatedCostUsd.toFixed(4)}`);
+    log('calls', `${rec.id} finished: ${rec.status} (${rec.endReason ?? ''}) ai=${rec.aiSeconds.toFixed(1)}s estimate=${rec.estimatedCostUsd?.toFixed(4) ?? 'unavailable'}`);
     for (const [ch, id] of this.byChannel) if (id === rec.id) this.byChannel.delete(ch);
     // keep the finished call in memory for a while for fast lookups
     setTimeout(() => this.calls.delete(rec.id), 30 * 60 * 1000).unref();

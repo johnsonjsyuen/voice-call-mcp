@@ -56,11 +56,14 @@ It publishes MCP on host loopback using `MCP_LISTEN_PORT`, with the container li
 |---|---|---|
 | `E2E_ISOLATED` | `false` | Set to `true` only on a [disposable test stack](setup.md#isolated-end-to-end-check) |
 | `GROK_MODE` | `mock` | `mock` or `live` |
-| `XAI_API_KEY` | | Required for `live`. Set with `./scripts/set-xai-key.sh` |
+| `XAI_API_KEY` | | Required for live xAI. Set with `./scripts/set-xai-key.sh` |
 | `XAI_REALTIME_URL` | `wss://api.x.ai/v1/realtime` | |
 | `MOCK_GROK_URL` | `ws://127.0.0.1:8091/v1/realtime` | The mock-grok container (`--profile mock`) |
 | `GROK_MODEL` | `grok-voice-latest` | |
-| `VOICE_PROVIDER` | `xai` | Installed realtime adapter. The bundled adapter uses Grok Voice |
+| `VOICE_PROVIDER` | `xai` | `xai` or `openai` |
+| `OPENAI_API_KEY` | | Required for live OpenAI. Keep this project key private |
+| `OPENAI_REALTIME_MODEL` | `gpt-realtime-2.1-mini` | OpenAI Realtime model ID |
+| `OPENAI_REALTIME_VOICE` | `marin` | Built-in OpenAI voice |
 | `GROK_VOICE` | `eve` | Select a [built-in voice or custom ID](https://docs.grok.com/developers/model-capabilities/audio/speech-to-speech#available-voices) under **Voice & languages** |
 | `GROK_LANGUAGE_HINT` | `en` | Transcription hint |
 | `INBOUND_VOICE_LANGUAGE` / `OUTBOUND_VOICE_LANGUAGE` | `en` | Preferred spoken language for each direction, e.g. `es` or `pt-BR` |
@@ -69,6 +72,38 @@ It publishes MCP on host loopback using `MCP_LISTEN_PORT`, with the container li
 | `GROK_TOOL_FORMAT` | `flat` | `flat` or `nested` function-tool JSON shape |
 | `OUTBOUND_GREET_WAIT_MS` | `2500` | How long the agent waits for the other side to speak first on outbound calls |
 | `BARGE_IN_SEND_CANCEL` | `false` | Send `response.cancel` when the caller talks over the agent |
+
+#### OpenAI Realtime
+
+Use **Settings → Voice providers → Edit account** to select **OpenAI Realtime**.
+Start in **Test** with the local mock service running. For live use, enter an OpenAI
+Platform project key in the OpenAI field and select **Live**. Save and wait for
+idle activation. For an environment-managed bridge set `VOICE_PROVIDER=openai`,
+`OPENAI_API_KEY` and `GROK_MODE=live`, then recreate the bridge with that environment.
+Dashboard-managed values take precedence. Switch back with `VOICE_PROVIDER=xai`
+or the same service selector. Each service retains its own key, model and voice.
+
+A saved voice preset overrides the shared provider. To switch just one assistant,
+add an OpenAI account, add a voice to it and select that preset for the assistant.
+Check the shared provider and mode with MCP `get_system_status`. Asterisk, gateway
+routing and MCP credentials stay unchanged. Mock mode uses only the mock key.
+**Mock voice alone does not prevent real dialling.** Run `node test/openai-check.ts`
+from `bridge/` after `npm ci` for an isolated test with a fake PBX.
+
+Live calls send audio, instructions, call context and tool results to OpenAI over
+the [Realtime WebSocket](https://developers.openai.com/api/docs/guides/voice-websockets).
+The [default model](https://developers.openai.com/api/docs/models/gpt-realtime-2.1-mini)
+uses PCMU audio and server VAD with automatic interruption. Caller transcription
+uses `gpt-transcribe` and the two-letter part of `GROK_LANGUAGE_HINT` when available.
+Grok tool nesting and explicit barge-in cancellation settings only apply to xAI.
+Check Platform usage for model and transcription charges. OpenAI voice estimates
+are unavailable (`estimated_cost_usd` is null). Carrier estimates remain separate.
+
+Use xAI for scripted disclosure, saved greetings, verbatim `say`, inbound or outbound
+voicemail, and `handoff_on_human` with its menu options. The OpenAI adapter rejects
+incompatible calls before dialling or answering and refuses `say` during a call.
+It never substitutes a generated approximation for a script. Keep a suitable AI
+disclosure in place and use xAI when a scripted introduction is required.
 
 ### Identity and prompts
 

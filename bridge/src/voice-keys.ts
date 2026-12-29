@@ -12,8 +12,8 @@ export function attachKeys(db:DatabaseSync, dir:string) {
   db.exec('CREATE TABLE IF NOT EXISTS voice_keys.credentials(id TEXT PRIMARY KEY, account_id TEXT NOT NULL, secret TEXT NOT NULL) STRICT');
 }
 
-export function sharedVoiceKey(db:DatabaseSync): string | undefined {
+export function sharedVoiceKey(db:DatabaseSync, id='shared'): string | undefined {
   if (!db.prepare('PRAGMA database_list').all().some(row=>row.name==='voice_keys')) return;
-  const row = db.prepare("SELECT secret FROM voice_keys.credentials WHERE id='shared' AND account_id='shared'").get();
+  const row = db.prepare("SELECT secret FROM voice_keys.credentials WHERE id=? AND account_id=?").get(id,id);
   return row ? String(row.secret) : undefined;
 }
