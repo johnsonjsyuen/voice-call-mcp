@@ -1,14 +1,13 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
-import { statSync } from 'node:fs';
+import { statSync, writeFileSync, unlinkSync } from 'node:fs';
 import { request } from 'node:https';
 import { createServer, type AddressInfo, type Server } from 'node:net';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { connect, type TLSSocket } from 'node:tls';
 import type { Ari } from '../src/ari.ts';
-import type { CallManager } from '../src/calls.ts';
 import { testDataDir } from './test-data.ts';
 
 const dir = testDataDir();
@@ -60,7 +59,8 @@ let now = Date.now();
 let gateway = startAndroidGateway(process.env, () => now)!;
 await once(gateway.server,'listening');
 const ari = Object.assign(new EventEmitter(),{ connected:false }) as unknown as Ari;
-const calls = Object.assign(new EventEmitter(),{ activeCount:() => 0 }) as unknown as CallManager;
+const { CallManager } = await import('../src/calls.ts');
+const calls = new CallManager(ari);
 let dashboard = startDashboard(calls,ari,process.env,Date.now,gateway)!;
 await once(dashboard,'listening');
 
@@ -210,22 +210,78 @@ try {
   assert.equal(ready.lines[0].audio_verified,false);
   assert.equal(ready.lines[0].audio_access,true);
   assert.deepEqual(ready.lines[0].reasons,['outgoing_disabled']);
+  const lock = join(dir,'.update-maintenance');
+  writeFileSync(lock,'');
+  try {
+    const paused = await snapshot();
+    assert.equal(paused.pbx_connected,true);
+    assert.equal(paused.lines[0].sip,'online');
+    assert.ok(paused.lines.every((line:{status:string;reasons:string[]})=>
+      line.status==='unavailable' && line.reasons.includes('maintenance_locked')));
+    assert.deepEqual((await (await post('status')).json()).lineHealth,paused);
+  } finally { unlinkSync(lock); }
+
+  const android = config.system!.gateways[0];
+  const savedPolicy = config.gateways;
+  const savedDialling = config.realWorldDialling;
+  android.outgoing = true;
+  config.gateways = {...savedPolicy,mode:'auto'};
+  config.realWorldDialling = false;
+  assert.deepEqual((await snapshot()).lines[0].reasons,['outgoing_policy_blocked']);
+  config.realWorldDialling = true;
+  assert.equal((await snapshot()).lines[0].outgoing,'ready');
+  config.gateways = {...savedPolicy,mode:'fixed',fixed:'landline'};
+  assert.deepEqual((await snapshot()).lines[0].reasons,['outgoing_policy_blocked']);
+  config.gateways = savedPolicy;
+  config.realWorldDialling = savedDialling;
+  android.outgoing = false;
+
+  // Seed only the state read by CallManager's real admission counter. No originate.
+  calls.calls.set('reservation',{rec:{gateway:'android',direction:'outbound',status:'queued'}} as never);
+  const reserved = (await snapshot()).lines[0];
+  assert.equal(reserved.status,'unavailable');
+  assert.ok(reserved.reasons.includes('capacity_exhausted'));
+  calls.calls.delete('reservation');
+  const rings = calls['pendingRings'];
+  rings.set('ring',{record:{gateway:'android'}} as never);
+  assert.equal((await snapshot()).lines[0].status,'unavailable');
+  rings.delete('ring');
+  assert.equal((await snapshot()).lines[0].status,'ready');
+
   const idle = endpoint;
   endpoint = {resource:'android-gw',state:'online',channel_ids:['private-channel']};
   assert.equal((await snapshot()).lines[0].activity,'busy');
+  android.limits.simultaneous = 2;
+  const partial = (await snapshot()).lines[0];
+  assert.equal(partial.activity,'in_use');
+  assert.equal(partial.status,'ready');
+  assert.equal(partial.capacity,2);
+  endpoint = {resource:'android-gw',state:'online',channel_ids:['one','two']};
+  assert.equal((await snapshot()).lines[0].status,'unavailable');
+  endpoint = idle;
+  await phone('/v1/sync',{...health,callState:'ringing'},token);
+  const ringing = (await snapshot()).lines[0];
+  assert.equal(ringing.status,'unavailable');
+  assert.deepEqual(ringing.reasons,['line_busy','outgoing_disabled']);
+  await phone('/v1/sync',health,token);
+  android.limits.simultaneous = 1;
   endpoint = {resource:'android-gw',state:'online'};
   assert.equal((await snapshot()).lines[0].status,'degraded');
   endpoint = {resource:'android-gw',state:'unknown',channel_ids:[]};
   assert.equal((await snapshot()).lines[0].status,'unknown');
   endpoint = {resource:'android-gw',state:'offline',channel_ids:[]};
   assert.equal((await snapshot()).lines[0].status,'unavailable');
+  endpoint = {resource:'android-gw',state:'online',channel_ids:['private-channel']};
+  assert.equal((await (await post('status')).json()).gateways[0].channels,1);
   endpoint = null;
-  assert.equal((await (await post('status')).json()).lineHealth.lines[0].status,'unknown');
+  const unavailableSample = await (await post('status')).json();
+  assert.equal(unavailableSample.lineHealth.lines[0].status,'unknown');
+  assert.equal(unavailableSample.gateways[0].channels,undefined);
   endpoint = idle;
-  await phone('/v1/sync',{...health,privileged:false,callState:'ringing'},token);
+  await phone('/v1/sync',{...health,privileged:false},token);
   const busy = (await snapshot()).lines[0];
   assert.equal(busy.status,'unavailable');
-  assert.ok(busy.reasons.includes('audio_access_denied') && busy.reasons.includes('line_busy'));
+  assert.deepEqual(busy.reasons,['audio_access_denied','outgoing_disabled']);
   assert.equal(state.online,true);
   assert.deepEqual(state.health,health);
   const mobile = {state:'ready',carrier:'Test Carrier',network:'4G LTE',level:3,dbm:-94,roaming:false};

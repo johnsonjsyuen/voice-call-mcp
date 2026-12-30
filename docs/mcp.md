@@ -179,14 +179,21 @@ Call `get_line_health` with `{}` or open **Overview → Gateways**. The response
 available direction. This snapshot neither authorises nor places a call. Destination
 rules, schedules and normal confirmation still apply.
 
-- `ready` requires online SIP, idle channels and a fresh Android report with registration,
+- `ready` requires online SIP, spare capacity and a fresh, idle Android report with registration,
   cellular service and audio access. Audio access describes permission only.
 - `degraded` means SIP is online but evidence is incomplete. Android samples expire
   after 90 seconds. Missing or stale reports yield null device checks. On a landline,
   activity covers SIP channels only. An online ATA cannot confirm dial tone or physical service.
 - `unavailable` indicates a blocked direction, disconnected PBX, offline endpoint,
-  busy line or failed Android check.
+  maintenance lock, full line, busy Android phone or failed Android check.
 - `unknown` means SIP status could not be established and no known blocker took precedence.
+
+The `capacity` field is the simultaneous call limit. Activity `in_use` means some
+capacity remains. The bridge checks both SIP channels and its own reservations
+(including queued calls and pending rings) against the limit independently, since
+the same call may appear in both. A fresh non-idle Android phone is always busy.
+During an update, `maintenance_locked` blocks both directions even if `pbx_connected`
+is true.
 
 Use the `reasons` array for machine-readable details such as `telemetry_stale`,
 `outgoing_disabled`, `line_busy` and `physical_line_unverified`. No audio probe runs,

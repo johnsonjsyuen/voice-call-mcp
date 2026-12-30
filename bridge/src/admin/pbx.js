@@ -4,6 +4,15 @@ const statusLabels = {
   running:'Running', stopped:'Stopped', absent:'Not installed', unhealthy:'Needs attention',
 };
 
+// Replace the cached snapshot even when Overview is not the active tab.
+export function interruptedStatus(status) {
+  const clearDevice = device=>({...device,state:'unknown',channels:undefined});
+  const androidGateways = Object.fromEntries(Object.entries(status.androidGateways ?? {}).map(
+    ([id,state])=>[id,{...state,online:false,health:undefined,localSetup:undefined,stale:true}]));
+  return {...status,stale:true,connected:false,lineHealth:undefined,androidGateways,
+    devices:status.devices.map(clearDevice),gateways:status.gateways?.map(clearDevice)};
+}
+
 export function lineReadiness(line) {
   if (!line) return '';
   const note = line.kind==='landline' ? 'Physical line and audio unverified' :
@@ -11,7 +20,7 @@ export function lineReadiness(line) {
   const details = line.reasons.filter(r=>!['physical_line_unverified','telemetry_missing','telemetry_stale',
     'activity_unknown','line_busy','sip_unknown','sip_offline'].includes(r));
   return html`<small>Incoming · ${human(line.incoming)} · Outgoing · ${human(line.outgoing)}</small>
-    <small>SIP ${line.sip} · ${line.kind==='landline'?'SIP activity':'Activity'} ${line.activity} · ${note}</small>
+    <small>SIP ${line.sip} · ${line.kind==='landline'?'SIP activity':'Activity'} ${line.activity.replaceAll('_',' ')} · ${note}</small>
     ${details.length ? html`<small>${details.map(human).join(' · ')}</small>` : ''}`;
 }
 

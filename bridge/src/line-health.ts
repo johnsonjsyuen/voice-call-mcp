@@ -1,6 +1,8 @@
 import { z } from 'zod';
 import type { Ari } from './ari.ts';
 import type { AndroidGateway } from './android-gateway.ts';
+import type { CallManager } from './calls.ts';
+import { maintenanceLocked } from './maintenance.ts';
 import { config } from './config.ts';
 import { legacySystem } from './phone-system.ts';
 import { pbxConnected } from './admin/pbx.ts';
@@ -20,14 +22,17 @@ export async function readEndpoints(ari:Ari) {
   } catch { /* ARI errors may include sensitive request details. */ }
 }
 
+type Occupancy = Pick<CallManager,'gatewayOccupancy'>;
 type Devices = Awaited<ReturnType<typeof readEndpoints>>;
 type Reports = ReturnType<AndroidGateway['reports']>;
 
-export function lineHealth(ari:Ari, devices:Devices, reports?:Reports) {
+export function lineHealth(ari:Ari, calls:Occupancy, devices:Devices, reports?:Reports) {
+  const maintenance = maintenanceLocked();
   const connected = pbxConnected(ari);
   const system = config.system ?? legacySystem(process.env,{});
-  const lines = system.gateways.map(({id,kind,endpoint,incoming,outgoing})=>{
+  const lines = system.gateways.map(({id,kind,endpoint,incoming,outgoing,limits})=>{
     const reasons:string[] = [];
+    if (maintenance) reasons.push('maintenance_locked');
     const device = connected && devices ? devices.find(d=>d.id===endpoint) : undefined;
     const sip = device?.state==='online' || device?.state==='offline' ? device.state : 'unknown';
     if (!connected) reasons.push('pbx_disconnected');
@@ -46,14 +51,23 @@ export function lineHealth(ari:Ari, devices:Devices, reports?:Reports) {
       if (!health.cellular) reasons.push('cellular_unavailable');
     }
     if (!android) reasons.push('physical_line_unverified');
-    const busy = !!device?.channels || (!!health && health.callState!=='idle');
-    const activity = busy ? 'busy' : device?.channels===0 && (!android || health) ? 'idle' : 'unknown';
-    if (activity!=='idle') reasons.push(busy?'line_busy':'activity_unknown');
+    // ARI and the bridge can observe the same call. Match the two independent
+    // admission checks, including reservations made before a channel appears.
+    const occupied = Math.max(device?.channels ?? 0, calls.gatewayOccupancy(id));
+    const capacity = limits.simultaneous;
+    const full = occupied >= capacity;
+    const busy = full || (!!health && health.callState!=='idle');
+    const activity = busy ? 'busy' : occupied ? 'in_use' :
+      device?.channels===0 && (!android || health) ? 'idle' : 'unknown';
+    if (full) reasons.push('capacity_exhausted');
+    if (busy) reasons.push('line_busy');
+    if (activity==='unknown') reasons.push('activity_unknown');
+    else if (!busy && device?.channels===undefined && sip==='online') reasons.push('channels_unknown');
 
-    const blocked = !connected || sip==='offline' || busy ||
+    const blocked = maintenance || !connected || sip==='offline' || busy ||
       (health && (!health.registered || !health.privileged || !health.cellular));
     const state = blocked ? 'unavailable' : sip==='unknown' ? 'unknown' :
-      !health || activity==='unknown' ? 'degraded' : 'ready';
+      !health || device?.channels===undefined ? 'degraded' : 'ready';
     const direction = (enabled:boolean, key:'incoming'|'outgoing')=>{
       if (!enabled || (report?.paired && !report[key])) {
         reasons.push(key+'_disabled');
@@ -70,7 +84,7 @@ export function lineHealth(ari:Ari, devices:Devices, reports?:Reports) {
     const outbound = direction(outgoing,'outgoing');
     return {
       id, kind, status:inbound==='unavailable' && outbound==='unavailable' ? 'unavailable' : state,
-      incoming:inbound, outgoing:outbound, sip, activity, telemetry,
+      incoming:inbound, outgoing:outbound, sip, activity, capacity, telemetry,
       audio_access:health?.privileged ?? null, cellular:health?.cellular ?? null,
       registered:health?.registered ?? null, audio_verified:false, reasons,
     };
@@ -78,10 +92,10 @@ export function lineHealth(ari:Ari, devices:Devices, reports?:Reports) {
   return { pbx_connected:connected, lines };
 }
 
-export async function getLineHealth(ari:Ari, android?:AndroidGateway) {
+export async function getLineHealth(ari:Ari, calls:Occupancy, android?:AndroidGateway) {
   const devices = await readEndpoints(ari);
   let reports;
   try { reports = android?.reports(); }
   catch { /* Storage failure means no current telemetry. */ }
-  return lineHealth(ari,devices,reports);
+  return lineHealth(ari,calls,devices,reports);
 }

@@ -275,7 +275,7 @@ function buildServer(calls: CallManager, ari: Ari, disconnected: AbortSignal, al
     description: 'Read installed gateway readiness by direction. SIP reachability cannot verify physical service or end-to-end audio. Does not authorise a call.',
     annotations: { readOnlyHint:true },
     inputSchema: {},
-  }, wrap(() => getLineHealth(ari,android)));
+  }, wrap(() => getLineHealth(ari,calls,android)));
 
   if (allowed('system:read')) s.registerTool('get_system_status', {
     title: 'Telephony system status',

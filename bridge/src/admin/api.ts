@@ -185,12 +185,12 @@ export function adminApi(calls: CallManager, ari: Ari, android?:AndroidGateway) 
         // Keep the extension visible when two phones have similar names.
         const phoneNames = Object.fromEntries(system.extensions.map(e=>[e.number,e.name+' ('+e.number+')']));
         const gateways = system.gateways.map(({id,name,kind,endpoint,incoming,outgoing})=>{
-          const device = devices.find(d=>d.id === endpoint);
+          const device = sample?.find(d=>d.id === endpoint);
           return {id,name,kind,incoming,outgoing,state:device?.state,channels:device?.channels};
         });
         const pending = pendingEquipment(config.dataDir);
         return {
-          androidGateways, lineHealth:lineHealth(ari,sample,androidGateways),
+          androidGateways, lineHealth:lineHealth(ari,calls,sample,androidGateways),
           pendingPbx:pending.pending || pendingPhoneSettings(), pendingPhones:pending.extensions,
           revisionMismatch:ari.revisionMismatch, draftRoutes:!!draft?.system, devices:phones, deviceNames, phoneNames, gateways, aliases: names, dateFormat:config.dateFormat, track: updateTrack(), refreshed, stale, connected: ari.connected, mode: config.mode, agent: config.agentName,
           maintenance: maintenanceLocked(), update: lastUpdateCheck(),
