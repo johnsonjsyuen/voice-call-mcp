@@ -2,6 +2,7 @@ import { lineHealth, readEndpoints } from '../line-health.ts';
 import type { AndroidGateway } from '../android-gateway.ts';
 import { applyPhones, PhoneSetupError } from './install.ts';
 import { z } from 'zod';
+import { postCallInbox, saveCallReview } from './history.ts';
 import { historyRequest, history, unreadVoicemails, saveVoicemailRead, aliases, directoryIndex, retentionPolicy, saveRetentionPolicy } from './history.ts';
 import { checkUpdates, lastUpdateCheck, updateTrack } from './updates.ts';
 import type { Ari } from '../ari.ts';
@@ -41,6 +42,8 @@ const request = z.discriminatedUnion('action', [
     user:string.max(80),controlPassword:string.max(160),mediaPassword:string.max(160),confirm:z.boolean().optional(),version:deploymentVersion}),
   z.strictObject({action:z.literal('removeManagedPbx'),confirm:z.boolean()}),
   historyRequest, libraryEdit,
+  z.strictObject({ action:z.literal('postCallInbox') }),
+  z.strictObject({ action:z.literal('saveCallReview'), id, disposition:z.enum(['reviewed','dismissed']) }),
   z.strictObject({action:z.literal('previewCall'),destination:string.max(40),profileId:string.max(60).optional()}),
   z.strictObject({ action:z.literal('saveVoicemailRead'), id, read:z.boolean() }),
   z.object({ action:z.literal('retentionPolicy') }),
@@ -109,7 +112,7 @@ export function adminApi(calls: CallManager, ari: Ari, android?:AndroidGateway) 
 
   return async (input: unknown) => {
     const data = request.parse(input);
-    if (maintenanceLocked() && ['applyPhones','saveProfile','activatePreferences', 'discardDeployment', 'discardPendingSetting', 'expectCall', 'editContact', 'renameDevice', 'checkUpdates', 'saveContact', 'deleteContact', 'suggestion', 'closeTask', 'savePrompt', 'saveSettings', 'saveEquipment', 'saveRetentionPolicy', 'saveVoicemailRead'].includes(data.action)) {
+    if (maintenanceLocked() && ['applyPhones','saveProfile','activatePreferences', 'discardDeployment', 'discardPendingSetting', 'expectCall', 'editContact', 'renameDevice', 'checkUpdates', 'saveContact', 'deleteContact', 'suggestion', 'closeTask', 'savePrompt', 'saveSettings', 'saveEquipment', 'saveRetentionPolicy', 'saveVoicemailRead','saveCallReview'].includes(data.action)) {
       throw new InvalidEdit('An update is in progress. Try saving again when it finishes.');
     }
     switch (data.action) {
@@ -200,6 +203,8 @@ export function adminApi(calls: CallManager, ari: Ari, android?:AndroidGateway) 
           routes: system.gateways.filter(g=>g.incoming).map(g=>({ ...routeView(draft ?? active,g.id,new Date()), name:g.name })),
         };
       }
+      case 'postCallInbox': return postCallInbox();
+      case 'saveCallReview': return edit(() => saveCallReview(data.id,data.disposition));
       case 'previewCall':
         try { return calls.previewCall({destination:data.destination,profileId:data.profileId,objective:''}); }
         catch { throw new InvalidEdit('Check the destination, dialling permissions and assistant settings.'); }

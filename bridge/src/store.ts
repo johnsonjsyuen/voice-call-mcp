@@ -39,6 +39,12 @@ const migrations = [
     updateIncomingRulesView(db);
     db.exec('ALTER TABLE voice_presets ADD COLUMN language_settings TEXT CHECK(language_settings IS NULL OR json_valid(language_settings))');
   },
+  (db: DatabaseSync) => db.exec(`
+    CREATE TABLE call_reviews (
+      call_id TEXT PRIMARY KEY REFERENCES call_content(call_id) ON DELETE CASCADE,
+      disposition TEXT NOT NULL CHECK(disposition IN ('reviewed','dismissed'))
+    ) STRICT;
+  `),
 ];
 let connection: DatabaseSync | undefined;
 let retentionTimer: NodeJS.Timeout | undefined;
