@@ -1,8 +1,19 @@
-import { html, button, modal, input, icon, stamp } from './view.js';
+import { html, button, modal, input, icon, stamp, human } from './view.js';
 
 const statusLabels = {
   running:'Running', stopped:'Stopped', absent:'Not installed', unhealthy:'Needs attention',
 };
+
+export function lineReadiness(line) {
+  if (!line) return '';
+  const note = line.kind==='landline' ? 'Physical line and audio unverified' :
+    line.telemetry==='fresh' ? 'Audio path unverified' : 'Android report '+line.telemetry+' · Audio unverified';
+  const details = line.reasons.filter(r=>!['physical_line_unverified','telemetry_missing','telemetry_stale',
+    'activity_unknown','line_busy','sip_unknown','sip_offline'].includes(r));
+  return html`<small>Incoming · ${human(line.incoming)} · Outgoing · ${human(line.outgoing)}</small>
+    <small>SIP ${line.sip} · ${line.kind==='landline'?'SIP activity':'Activity'} ${line.activity} · ${note}</small>
+    ${details.length ? html`<small>${details.map(human).join(' · ')}</small>` : ''}`;
+}
 
 export function reachable(device) {
   return !!device?.channels || device?.state==='online';

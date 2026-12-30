@@ -1,3 +1,5 @@
+import { lineHealth, readEndpoints } from '../line-health.ts';
+import type { AndroidGateway } from '../android-gateway.ts';
 import { applyPhones, PhoneSetupError } from './install.ts';
 import { z } from 'zod';
 import { historyRequest, history, unreadVoicemails, saveVoicemailRead, aliases, directoryIndex, retentionPolicy, saveRetentionPolicy } from './history.ts';
@@ -100,7 +102,7 @@ function edit<T>(work: () => T): T {
   }
 }
 
-export function adminApi(calls: CallManager, ari: Ari) {
+export function adminApi(calls: CallManager, ari: Ari, android?:AndroidGateway) {
   let devices: { id: string; state: string; channels: number }[] = [];
   let refreshed: number | null = null;
 
@@ -140,16 +142,15 @@ export function adminApi(calls: CallManager, ari: Ari) {
         return saveDocument('device-names', JSON.stringify(Object.fromEntries(names)));
       }
       case 'status': {
-        let stale = true;
-        if (ari.connected) {
-          try {
-            const list = z.array(z.object({ resource: string, state: string, channel_ids: z.array(string).default([]) }))
-              .parse(await ari.req('GET', '/endpoints/PJSIP'));
-            devices = list.map(item => ({ id: item.resource, state: item.state, channels: item.channel_ids.length }));
-            refreshed = Date.now();
-            stale = false;
-          } catch { /* Display the previous sample with its timestamp. */ }
+        const sample = await readEndpoints(ari);
+        const stale = !sample;
+        if (sample) {
+          devices = sample.map(d=>({...d,channels:d.channels ?? 0}));
+          refreshed = Date.now();
         }
+        let androidGateways;
+        try { androidGateways = android?.states(); }
+        catch { /* Keep PBX status available if gateway storage fails. */ }
         const counts = database().prepare(`SELECT count(*) AS total,
           count(*) FILTER (WHERE created_at >= ?) AS recent FROM calls`).get(new Date(Date.now() - 86400000).toISOString());
         const hourly = Array<number>(24).fill(0);
@@ -189,6 +190,7 @@ export function adminApi(calls: CallManager, ari: Ari) {
         });
         const pending = pendingEquipment(config.dataDir);
         return {
+          androidGateways, lineHealth:lineHealth(ari,sample,androidGateways),
           pendingPbx:pending.pending || pendingPhoneSettings(), pendingPhones:pending.extensions,
           revisionMismatch:ari.revisionMismatch, draftRoutes:!!draft?.system, devices:phones, deviceNames, phoneNames, gateways, aliases: names, dateFormat:config.dateFormat, track: updateTrack(), refreshed, stale, connected: ari.connected, mode: config.mode, agent: config.agentName,
           maintenance: maintenanceLocked(), update: lastUpdateCheck(),

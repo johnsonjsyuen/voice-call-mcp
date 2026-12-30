@@ -14,7 +14,7 @@ function signalBars(level) {
   </svg>`;
 }
 
-export function androidOverview(g,state,reachable) {
+export function androidOverview(g,state,reachable,summary = '') {
   const { online,health } = state;
   const mobile = online && health?.cellular ? health.mobile : undefined;
   const network = [mobile?.carrier, mobile?.network, mobile?.dbm != null && mobile.dbm+' dBm',
@@ -23,7 +23,7 @@ export function androidOverview(g,state,reachable) {
   const direction = incoming && outgoing ? 'Incoming & outgoing' : incoming ? 'Incoming only' : outgoing ? 'Outgoing only' : 'Paused';
   const calls = !online || !health?.cellular || (!incoming && !outgoing) ? '' :
     !health.privileged ? 'Call access needed' : g.channels ? 'In use' : !health.registered ? 'SIP unregistered' :
-    reachable == null ? 'SIP status unknown' : reachable ? 'Ready for calls' : 'SIP unreachable';
+    reachable == null ? 'SIP status unknown' : reachable ? 'SIP reachable' : 'SIP unreachable';
   return html`<div class="line device android-device">
     <div class="row wrap">${link(g.name,'gatewayRouting',g.id)}
       <button type="button" class="link state" data-do="androidSetup" data-id="${g.id}">
@@ -32,7 +32,7 @@ export function androidOverview(g,state,reachable) {
     </div>
     ${online && health ? html`<small class="${health.cellular?'':'mobile-warning'}">${signalBars(mobile?.level)}${network || cellularStatus(health)}</small>` :
       state.lastSeen ? html`<small>Last check-in ${stamp(state.lastSeen)}</small>` : ''}
-    <small>${[direction,calls].filter(Boolean).join(' · ')}</small>
+    <small>${[direction,calls].filter(Boolean).join(' · ')}</small>${summary}
   </div>`;
 }
 

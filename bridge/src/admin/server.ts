@@ -63,7 +63,7 @@ export function startDashboard(calls: CallManager, ari: Ari, env = process.env, 
   if (!proxy && !lan) origins.add('http://localhost:' + port);
   // Opening first-time setup must not take ownership of a CLI installation.
   if (verifier) adoptDocuments();
-  const api = adminApi(calls, ari);
+  const api = adminApi(calls, ari, android);
   const live = new WebSocketServer({ noServer: true, maxPayload: 128 });
   const streams = new Set<http.ServerResponse>();
   const expired = 'event: expired\ndata: sign-in\n\n';
@@ -246,14 +246,9 @@ export function startDashboard(calls: CallManager, ari: Ari, env = process.env, 
       const hasSettings = result && typeof result === 'object' && Object.hasOwn(result, 'fields');
       const manager=managerStatus();
       if (hasSettings) return send(200,{...result,...clientView(dir),manager,pbx:pbxStatus(ari)});
-      if (input.action==='status' && (managed || android)) {
-        let androidGateways;
-        try { androidGateways = android?.states(); }
-        catch { /* A gateway storage error does not prevent call and PBX status. */ }
-        const state = { ...result, androidGateways };
-        if (!managed) return send(200,state);
+      if (input.action==='status' && managed) {
         const pbx = pbxStatus(ari);
-        return send(200,{...state,manager,pbx,connected:pbx.connected,...(!pbx.connected ? {stale:true} : {})});
+        return send(200,{...result,manager,pbx,connected:pbx.connected,...(!pbx.connected ? {stale:true} : {})});
       }
       send(200,result ?? {});
     } catch (error) {
