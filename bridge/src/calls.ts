@@ -1,5 +1,5 @@
 // Call orchestration: ARI call lifecycle <-> chan_websocket media <-> Grok realtime.
-import { startVoicemail, finishVoicemail } from './voicemail.ts';
+import { startVoicemail, finishVoicemail, drainTranscription } from './voicemail.ts';
 import { approveOutboundMessage, OutboundAnswer, type OutboundVoicemailInput } from './outbound-voicemail.ts';
 import type { AnswerKind } from './answer-detector.ts';
 import { greetingChoices, greetingTool } from './greetings.ts';
@@ -632,7 +632,7 @@ export class CallManager extends EventEmitter {
     if (rt.outboundAnswer?.active) throw new Error('The outbound answer is still being handled.');
     if (rt.rec.callMode === 'playback') throw new Error('Playback only plays the approved announcement.');
     const listening = rt.rec.callMode === 'listen';
-    if (listening && !rt.openingComplete) throw new Error('Wait for the opening to finish.');
+    if (listening && (!rt.openingComplete || rt.handoff?.transcriptionPaused)) throw new Error('Wait for the opening to finish.');
     const local = listening || (rt.speech ?? config).voiceProvider==='openai';
     if (local && !rendererPort()) throw new Error(listening ? 'Listen mode requires local Kokoro for say.' : 'Verbatim say requires xAI or local Kokoro.');
     if (local && !rt.disclosed) throw new Error('Wait for the disclosure before using say.');
@@ -855,8 +855,12 @@ export class CallManager extends EventEmitter {
             await this.ari.hangup(ch.id).catch(() => undefined);
             return;
           }
-          try { await this.ari.addToBridge(rt.bridgeId, ch.id); }
-          catch {
+          try {
+            await this.ari.addToBridge(rt.bridgeId, ch.id);
+            rt.mediaJoined = true;
+            rt.startAfterJoin?.();
+            rt.startAfterJoin = undefined;
+          } catch {
             if (!rt.ended && !rt.aiDetached) {
               rt.rec.endReason ??= 'media_bridge_failed';
               await this.hangupCaller(rt);
@@ -1235,12 +1239,20 @@ export class CallManager extends EventEmitter {
     if (rt.media && (rt.rec.callMode === 'playback' || rt.rec.callMode === 'listen')) { conn.close(); return; }
     rt.media = conn;
     conn.once('start', () => {
-      if (rt.rec.callMode === 'playback') void this.playOpening(rt);
-      else void this.startGrok(rt);
+      const start = () => {
+        if (rt.ended || rt.ending || rt.rec.endReason || rt.media !== conn) return;
+        if (rt.rec.callMode === 'playback') void this.playOpening(rt);
+        else void this.startGrok(rt);
+      };
+      // MEDIA_START can precede the ARI bridge join. A clip can drain on an
+      // isolated channel, so wait for both signals before sending any audio.
+      if (!rt.mediaJoined && (rt.rec.callMode === 'playback' || rt.rec.callMode === 'listen'))
+        rt.startAfterJoin = start;
+      else start();
     });
     conn.on('audio', (buf: Buffer) => {
       if (rt.media !== conn || rt.ended || rt.rec.endReason || (rt.rec.voicemail && !rt.voicemailListening)) return;
-      if (rt.rec.callMode === 'playback' || (rt.rec.callMode === 'listen' && !rt.disclosed)) return;
+      if (rt.rec.callMode === 'playback' || (rt.rec.callMode === 'listen' && (!rt.disclosed || rt.handoff?.transcriptionPaused))) return;
       if (rt.rec.callMode !== 'listen' && rt.script && !rt.script.interruptible && !rt.outboundAnswer?.active) return;
       if (!rt.outboundAnswer?.audio(buf)) rt.grok?.appendAudio(buf);
     });
@@ -1307,7 +1319,9 @@ export class CallManager extends EventEmitter {
     if (listening) {
       // Never register the conversational audio, tool or turn handlers.
       grok.on('event', (ev:any) => {
-        if (rt.ended || rt.ending || rt.aiDetached || rt.rec.handoff?.state === 'connected') return;
+        if (rt.aiDetached || rt.rec.handoff?.state === 'connected') return;
+        if (rt.ended && !(rt.drainingTranscript && ev.type === 'conversation.item.input_audio_transcription.completed')) return;
+        if (rt.ending && !rt.drainingTranscript) return;
         if (ev.type === 'error' && ev.error?.code !== 'response_cancel_not_active') {
           rt.rec.endReason ??= 'transcription_failed';
           rt.ending = true;
@@ -1814,6 +1828,11 @@ export class CallManager extends EventEmitter {
     if (rt.rec.voicemail && rt.rec.answeredAt) {
       rt.rec.endedAt = nowIso();
       await finishVoicemail(rt);
+    } else if (rt.rec.callMode === 'listen' && rt.disclosed && !rt.aiDetached && !rt.handoff?.transcriptionPaused && !rt.ending) {
+      rt.rec.endedAt ??= nowIso();
+      rt.drainingTranscript = true;
+      await drainTranscription(rt);
+      rt.drainingTranscript = false;
     }
     rt.grok?.close();
     if (rt.afterSpeechTimer) clearTimeout(rt.afterSpeechTimer);

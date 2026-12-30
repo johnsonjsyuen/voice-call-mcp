@@ -342,6 +342,8 @@ async function runScenarios(ua: SipUA, status: any): Promise<void> {
           await sleep(1000);
           check('listen transcribes SIP speech without sending a reply',!!heard && !phone.lastEnergyAt());
           await ua.hangup();
+          check('listen closes after draining final transcripts',!!await waitUntil(async () =>
+            (await tool('get_call_status',{call_id})).data?.status === 'completed',5000));
         }
       }
     } finally { unlinkSync(file); }

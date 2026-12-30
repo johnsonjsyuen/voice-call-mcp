@@ -140,6 +140,9 @@ export const TERMINAL: CallStatus[] = ['completed', 'failed', 'busy', 'no_answer
 export interface Runtime {
   announcement?: string | Buffer;
   openingComplete?: boolean;
+  drainingTranscript?: boolean;
+  mediaJoined?: boolean;
+  startAfterJoin?: () => void;
   speech?: import('./profiles.ts').Speech;
   answerWait?: () => void;      // set while an inbound call is ringing before the answer delay ends
   abandoned?: boolean;          // caller hung up during the answer delay
@@ -188,7 +191,7 @@ export interface Runtime {
   handoff?: {
     ownerChannelId: string; holdBridgeId?: string; timer?: NodeJS.Timeout; briefResp?: number;
     ownerGone?: boolean; connecting?: boolean; callerHeld?: boolean;
-    humanAnswer?: boolean; holding?: boolean;
+    humanAnswer?: boolean; holding?: boolean; transcriptionPaused?: boolean;
     listener?: 'ringing' | 'joining' | 'listening';
   };
   protectedSpeech?: boolean;

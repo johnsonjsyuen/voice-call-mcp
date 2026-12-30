@@ -102,7 +102,8 @@ allowed test extension and a locally installed recording.
   and connection tones still apply.
 - Listen starts sending audio to the provider after any disclosure. Provider charges can apply.
   Read `get_call_transcript` with `calls:transcript`. With `calls:control`, use `say` (local Kokoro),
-  `handoff_call` with `mode: "cold"`, or `hang_up`. A missed transfer returns to listening. The
+  `handoff_call` with `mode: "cold"`, or `hang_up`. Transcription pauses before transfer and resumes only after the caller returns from a missed
+  transfer. At hangup the bridge waits up to 1.5 seconds for the last transcript. The
   separate `listen_call` tool invites the owner onto an interactive call.
 - Playback and listen keep the duration limit. Caller speech cannot interrupt local announcements.
   They skip automatic greetings and agent prompts. Omit callbacks, agent handoffs, menu navigation,

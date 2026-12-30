@@ -43,7 +43,7 @@ export class Handoffs {
     const m = p.mode ?? rt.rec.handoffMode ?? 'off';
     if (rt.ended || rt.ending || rt.rec.status !== 'answered' || rt.aiDetached) throw new Error(`Call ${rt.rec.id} is not answered/active.`);
     if (rt.rec.callMode === 'listen' || rt.rec.callMode === 'playback') {
-      if (!rt.openingComplete || rt.rec.endReason) throw new Error('Wait for the opening to finish.');
+      if (!rt.openingComplete || rt.rec.endReason || rt.handoff?.transcriptionPaused) throw new Error('Wait for the opening to finish.');
       if (m !== 'cold' || rt.rec.remoteParty === config.handoffTarget) throw new Error('Only cold transfer to another phone is available.');
     }
     if (m === 'off') throw new Error('Handoff is off for this call.');
@@ -187,6 +187,9 @@ export class Handoffs {
     const mode = this.checkHandoff(rt, p);
     const h: NonNullable<Runtime['handoff']> = rt.handoff?.listener ? rt.handoff : { ownerChannelId: `owner-${rec.id}-${Date.now().toString(36)}` };
     rt.handoff = h;
+    // The owner joins the media bridge before the caller reconnects. Stop
+    // transcription now so no private audio reaches the provider during setup.
+    h.transcriptionPaused = rec.callMode === 'listen';
     h.humanAnswer = p.humanAnswer;
     rec.handoff = { mode, state: 'ringing', requestedBy: p.by, target: config.handoffTarget, brief: p.brief || undefined, requestedAt: nowIso() };
     this.host.records.addTranscript(rt, 'event', `Handoff (${mode}) to ${config.ownerName} requested by ${p.by === 'agent' ? config.agentName : 'the operator'}${p.brief ? `: ${p.brief}` : ''}`);
@@ -412,7 +415,7 @@ export class Handoffs {
     info.failedReason = reason;
     // A private turn may still be streaming. Never reuse that session
     // with the caller if the owner drops or isolation cannot be confirmed.
-    if (wasBriefing || h.connecting) {
+    if (wasBriefing || h.connecting || (h.transcriptionPaused && info.answeredAt)) {
       rt.ending = true;
       rt.muted = true;
       rt.media?.flush();
@@ -428,7 +431,18 @@ export class Handoffs {
       await this.host.ari.removeFromBridge(h.holdBridgeId, rt.callerChannelId!).catch(() => undefined);
       void this.host.ari.destroyBridge(h.holdBridgeId).catch(() => undefined);
       h.holdBridgeId = undefined;
-      await this.host.ari.addToBridge(rt.bridgeId!, rt.callerChannelId!).catch((e) => log('calls', `${rt.rec.id} return from hold: ${e.message}`));
+      try {
+        await this.host.ari.addToBridge(rt.bridgeId!, rt.callerChannelId!);
+      } catch (e:any) {
+        if (h.transcriptionPaused) {
+          rt.ending = true;
+          rt.rec.endReason ??= 'handoff_interrupted';
+          this.emitHandoff(rt, 'failed', {reason});
+          await this.host.hangupCaller(rt);
+          return;
+        }
+        log('calls', `${rt.rec.id} return from hold: ${e.message}`);
+      }
     }
     if (h.humanAnswer) {
       await this.stopWaitAudio(rt.callerChannelId!, 'channels').catch(() => undefined);
@@ -436,6 +450,7 @@ export class Handoffs {
       rt.rec.summary ??= 'The owner could not take the call.';
     }
     if (rt.rec.callMode === 'playback' || rt.rec.callMode === 'listen') {
+      h.transcriptionPaused = false;
       this.host.records.addTranscript(rt, 'event', `Cold transfer failed (${reason})`);
       this.emitHandoff(rt, 'failed', {reason});
       if (rt.rec.callMode === 'playback') {

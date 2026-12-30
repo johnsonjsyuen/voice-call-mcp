@@ -54,7 +54,10 @@ class Ari extends EventEmitter {
   async answer() {}
   async mute() {}
   async createBridge(id:string) { return {id}; }
-  async addToBridge() {}
+  joiningOwner?: () => Promise<void>;
+  async addToBridge(_bridge:string,channel:string) {
+    if (channel.startsWith('owner-')) await this.joiningOwner?.();
+  }
   async removeFromBridge() {}
   async destroyBridge() {}
   async externalMediaWs({callId}:{callId:string}) { this.mediaId=callId; }
@@ -118,8 +121,14 @@ async function scenario(incoming:boolean,extra:object,run:(f:{
     const media = new Media();
     media.callId = ari.mediaId;
     calls.attachMedia(media as any);
+    const join = () => ari.emit('event',{type:'StasisStart',args:[],channel:{id:'media-'+ari.mediaId}});
+    if ('call_mode' in extra && extra.call_mode==='listen') { join(); await wait(10); }
     media.emit('start');
     if ('call_mode' in extra && extra.call_mode==='playback') {
+      await wait(40);
+      assert.equal(media.chunks.length,0,'no audio until ARI joins the media channel');
+      assert.equal(lines.length,0);
+      join();
       await run({ari,media,calls,id:ari.mediaId,sent:[],send:()=>assert.fail('Unexpected voice session'),tool});
       assert.equal(sessions.length,before,'playback never opens a provider socket');
       return;
@@ -199,6 +208,14 @@ try {
     assert.equal(ari.hung.length,0);
   });
   config.disclosureGreeting=false;
+  await scenario(false,{call_mode:'listen'},async ({media,sent,send,calls,id,ari})=>{
+    media.emit('audio',audio);
+    ari.emit('event',{type:'ChannelDestroyed',channel:{id:'out-'+id},cause:16});
+    await until(()=>sent.filter(e=>e.type==='input_audio_buffer.append').length===2,'final silence');
+    send(transcript('Final synthetic utterance.'));
+    await until(()=>calls.get(id)?.status==='completed','drained call');
+    assert(calls.get(id)?.transcript.some(t=>t.text==='Final synthetic utterance.'));
+  });
   delete process.env.KOKORO_PORT;
   await scenario(false,{call_mode:'playback',recording_id:'approved',after_playback:'cold'},async ({media,ari,id,tool})=>{
     await until(()=>media.boundaries.length===1,'recording without renderer');
@@ -272,6 +289,20 @@ try {
       assert(!ari.hung.includes('out-'+id));
       assert.equal(media.boundaries.length,1);
       assert(!sent.some(e=>['response.create','conversation.item.create'].includes(e.type)));
+      const inputs = () => sent.filter(e=>e.type==='input_audio_buffer.append').length;
+      media.emit('audio',audio);
+      await until(()=>inputs()===2,'caller audio restored after missed transfer');
+      let joining = false;
+      let release!: () => void;
+      ari.joiningOwner = () => new Promise<void>(resolve => { joining = true; release = resolve; });
+      await calls.handoff(id,{mode:'cold'});
+      ari.emit('event',{type:'StasisStart',args:['handoff',id],channel:{id:ari.originated[2]}});
+      await until(()=>joining,'joining owner');
+      media.emit('audio',audio);
+      await wait(40);
+      assert.equal(inputs(),2,'owner audio stays out of the transcription session');
+      release();
+      await until(()=>calls.get(id)?.handoff?.state==='connected','listen transfer connected');
     });
   }
   config.voiceProvider='openai';
