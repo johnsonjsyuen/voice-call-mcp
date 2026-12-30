@@ -9,7 +9,7 @@ import { languages, settingsPage, sectionMenu, formChanges, prepareFields, depen
 import { libraryData, profileEditor, openingRow, prepareAssistant, assistantName } from './profiles.js';
 import { friendlyError, lineSections } from './labels.js';
 import { agentLimitsEditor, clientEditor, passwordEditor, showClientToken } from './clients.js';
-import { phoneServerEditor, phoneServerPanel, deviceStatus, reachable } from './pbx.js';
+import { phoneServerEditor, phoneServerPanel, deviceStatus, reachable, lineReadiness, interruptedStatus } from './pbx.js';
 import { androidGatewaySetup, androidOverview, updateAndroidGateway } from './android-gateway.js';
 
 installPickers();
@@ -241,13 +241,17 @@ function overview(s) {
           ${d.pending ? html`<span class="pending">Pending setup</span>` : s.stale ? '' : deviceStatus(d)}</button>`) : empty('No phones connected yet.')}
         <div class="foot">${link('Manage extensions','goSettings','extensions')}</div></section>
         ${s.gateways?.length ? html`<section class="panel"><div class="panelhead"><h2>Gateways</h2>${link('Manage','goSettings','gateways')}</div>
-          ${s.gateways.map(g=>g.kind === 'android' && s.androidGateways?.[g.id]?.paired ?
-            androidOverview(g,s.androidGateways[g.id],s.stale ? null : reachable(g)) : html`<div class="line device">
+          ${s.gateways.map(g=>{
+            const line = s.lineHealth?.lines.find(line=>line.id===g.id && line.kind===g.kind);
+            const summary = lineReadiness(line);
+            return g.kind === 'android' && s.androidGateways?.[g.id]?.paired ?
+            androidOverview(g,s.androidGateways[g.id],line?.sip ?? 'unknown',summary) : html`<div class="line device">
             <div>${link(g.name,'gatewayRouting',g.id)}
               ${g.kind === 'android' ? html`<small>${link('Android app setup','androidSetup',g.id)}</small>` :
                 s.stale || !reachable(g) ? html`<small>${link('Device setup','deviceSetup',g.id)}</small>`:''}<small>${g.incoming && g.outgoing ? 'Incoming & outgoing' :
-              g.incoming ? 'Incoming only' : g.outgoing ? 'Outgoing only' : 'Off'}</small></div>
-            ${g.incoming || g.outgoing ? deviceStatus(g,s.stale?'Unknown':'') : ''}</div>`)}
+              g.incoming ? 'Incoming only' : g.outgoing ? 'Outgoing only' : 'Off'}</small>${summary}</div>
+            ${g.incoming || g.outgoing ? deviceStatus(g,s.stale?'Unknown':'') : ''}</div>`;
+          })}
         </section>`:''}
         ${updatePanel(s)}</div></div>`;
   renderLive(content, body);
@@ -290,8 +294,14 @@ async function refresh() {
   } catch (e) {
     if (!signed || e.name === 'AbortError') return;
     $('#connection').textContent = 'Connection interrupted. Retrying…';
-    if (page === 'overview' && lastStatus) overview({ ...lastStatus, stale:true });
     if (!lastStatus) throw e;
+    lastStatus = interruptedStatus(lastStatus);
+    const android = details.open && $('#androidGatewaySetup');
+    if (android && lastStatus.androidGateways[android.dataset.id]) {
+      updateAndroidGateway(android,lastStatus.androidGateways[android.dataset.id]);
+    }
+    if (page === 'overview') overview(lastStatus);
+    if (page === 'settings' && section==='phones' && settings?.pbx) updatePhoneServer(settings.pbx);
   } finally {
     refreshing = false;
     if (again) { again = false; void refresh().catch(report); }

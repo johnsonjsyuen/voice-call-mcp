@@ -186,6 +186,35 @@ A typical loop: `make_call`, then repeat `wait_for_call_event(call_id, since_seq
 | `get_base_prompt` | | Returns the effective prompt and source (`file`, `sqlite` or `builtin`) |
 | `set_base_prompt` | `text` or `reset` | Stores the prompt in SQLite. Supersedes `base.md` from the next call |
 | `get_system_status` | | ARI health, voice mode, allowlist, real-world dialling, active calls |
+| `get_line_health` | | Read installed gateway readiness by direction (`system:read`) |
+
+### Line readiness
+
+Call `get_line_health` with `{}` or open **Overview → Gateways**. The response includes
+`pbx_connected` and one entry in `lines` per installed gateway, keyed by its configuration
+`id`. Check `incoming` and `outgoing` separately. Overall `status` reflects the best
+available direction. This snapshot neither authorises nor places a call. Destination
+rules, schedules and normal confirmation still apply.
+
+- `ready` requires online SIP, spare capacity and a fresh, idle Android report with registration,
+  cellular service and audio access. Audio access describes permission only.
+- `degraded` means SIP is online but evidence is incomplete. Android samples expire
+  after 90 seconds. Missing or stale reports yield null device checks. On a landline,
+  activity covers SIP channels only. An online ATA cannot confirm dial tone or physical service.
+- `unavailable` indicates a blocked direction, disconnected PBX, offline endpoint,
+  maintenance lock, full line, busy Android phone or failed Android check.
+- `unknown` means SIP status could not be established and no known blocker took precedence.
+
+The `capacity` field is the simultaneous call limit. Activity `in_use` means some
+capacity remains. The bridge checks both SIP channels and its own reservations
+(including queued calls and pending rings) against the limit independently, since
+the same call may appear in both. A fresh non-idle Android phone is always busy.
+During an update, `maintenance_locked` blocks both directions even if `pbx_connected`
+is true.
+
+Use the `reasons` array for machine-readable details such as `telemetry_stale`,
+`outgoing_disabled`, `line_busy` and `physical_line_unverified`. No audio probe runs,
+so `audio_verified` is always false.
 
 ## Voice agent tools
 
