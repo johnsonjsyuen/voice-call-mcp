@@ -1,3 +1,5 @@
+import type { AndroidGateway } from './android-gateway.ts';
+import { getLineHealth } from './line-health.ts';
 // Phase 3: authenticated Streamable HTTP MCP server so Grok Bot can drive calls.
 import http from 'node:http';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -14,7 +16,7 @@ import { activeMcpClient, authenticateMcpClient, bootstrapMcpClient, onMcpRevoca
 
 const ok = (data: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(data, null, 2) }] });
 const fail = (e: unknown) => ({ isError: true, content: [{ type: 'text' as const, text: `Error: ${(e as Error).message ?? String(e)}` }] });
-function buildServer(calls: CallManager, ari: Ari, disconnected: AbortSignal, allowed: (scope: McpScope) => boolean, active: () => boolean, agentId?: string): McpServer {
+function buildServer(calls: CallManager, ari: Ari, disconnected: AbortSignal, allowed: (scope: McpScope) => boolean, active: () => boolean, agentId?: string, android?:AndroidGateway): McpServer {
   const limits = readAgentLimits(config.dataDir,agentId);
   const eventWait = Math.min(config.waitMaxSec, limits.waitSeconds ?? config.waitMaxSec);
   const defaultWait = Math.min(config.waitDefaultSec,eventWait);
@@ -268,6 +270,13 @@ function buildServer(calls: CallManager, ari: Ari, disconnected: AbortSignal, al
     inputSchema: { instructions: z.string().optional(), context: z.string().optional() },
   }, wrap((a: any) => (a.instructions === undefined && a.context === undefined ? calls.inbound : calls.setInboundContext(a))));
 
+  if (allowed('system:read')) s.registerTool('get_line_health', {
+    title: 'Gateway line readiness',
+    description: 'Read installed gateway readiness by direction. SIP reachability cannot verify physical service or end-to-end audio. Does not authorise a call.',
+    annotations: { readOnlyHint:true },
+    inputSchema: {},
+  }, wrap(() => getLineHealth(ari,calls,android)));
+
   if (allowed('system:read')) s.registerTool('get_system_status', {
     title: 'Telephony system status',
     description: 'Health of Asterisk/ARI, voice mode (mock or live), allowlist, real-world dialling flag and active calls.',
@@ -296,7 +305,7 @@ function buildServer(calls: CallManager, ari: Ari, disconnected: AbortSignal, al
   return s;
 }
 
-export function startMcp(calls: CallManager, ari: Ari): http.Server {
+export function startMcp(calls: CallManager, ari: Ari, android?:AndroidGateway): http.Server {
   const dir = config.dataDir;
   bootstrapMcpClient(dir, config.mcpToken);
   const server = http.createServer(async (req, res) => {
@@ -338,7 +347,7 @@ export function startMcp(calls: CallManager, ari: Ari): http.Server {
     const disconnected = new AbortController();
     let mcp: McpServer;
     try {
-      mcp = buildServer(calls, ari, disconnected.signal, scope => client.scopes.includes(scope), active, client.agentId);
+      mcp = buildServer(calls, ari, disconnected.signal, scope => client.scopes.includes(scope), active, client.agentId, android);
     } catch {
       res.writeHead(500);
       res.end();

@@ -318,10 +318,13 @@ export class CallManager extends EventEmitter {
 
   idleForUpdate(): boolean { return !this.stopping && this.inboundInFlight === 0 && !this.pendingRings.size && this.activeCount() === 0; }
 
+  gatewayOccupancy(id: string): number {
+    return [...this.calls.values()].filter(r => r.rec.gateway === id && ACTIVE.includes(r.rec.status)).length +
+      [...this.pendingRings.values()].filter(r => r.record.gateway === id).length;
+  }
+
   private gatewayBusy(line: Gateway): boolean {
-    const count = [...this.calls.values()].filter(r => r.rec.gateway === line.id && ACTIVE.includes(r.rec.status)).length +
-      [...this.pendingRings.values()].filter(r => r.record.gateway === line.id).length;
-    return count >= (line.limits?.simultaneous ?? 1);
+    return this.gatewayOccupancy(line.id) >= (line.limits?.simultaneous ?? 1);
   }
 
   async makeCall(p: MakeCallRequest): Promise<CallRecord> {
