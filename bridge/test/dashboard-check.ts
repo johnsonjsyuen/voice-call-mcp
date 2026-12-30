@@ -247,13 +247,22 @@ try {
   assert.equal((await decide(item.id,winner)).status,200);
   writeCall(db,item,null);
   assert.equal((await reviews()).rows.length,0);
-  for (let i=1;i<=26;i++) writeCall(db,{...item,id:'review-'+i},null);
+  // The smallest ID is newest. The other 25 share a timestamp and sort by descending ID.
+  const reviewIds = Array.from({length:26},(_,i) => 'review-'+String(i+1).padStart(2,'0'));
+  const newest = reviewIds[0]!;
+  const later = new Date(Date.parse(item.createdAt)+1000).toISOString();
+  for (const id of reviewIds) writeCall(db,{...item,id,createdAt:id===newest ? later : item.createdAt},null);
+  const tied = reviewIds.slice(1).reverse();
+  const rowId = (row:{id:string}) => row.id;
   const batch = await reviews();
-  assert.equal(batch.rows.length,25);
+  assert.deepEqual(batch.rows.map(rowId),[newest,...tied.slice(0,24)]);
   assert.equal(batch.more,true);
-  assert.equal((await decide('review-1','dismissed')).status,200);
-  db.exec("DELETE FROM calls WHERE id='review-1'");
-  assert.equal((await decide('review-1','dismissed')).status,400);
+  assert.equal((await decide(newest,'dismissed')).status,200);
+  const refilled = await reviews();
+  assert.deepEqual(refilled.rows.map(rowId),tied); // review-02 was previously below the cutoff.
+  assert.equal(refilled.more,false);
+  db.prepare('DELETE FROM calls WHERE id=?').run(newest);
+  assert.equal((await decide(newest,'dismissed')).status,400);
   assert.equal(db.prepare('SELECT count(*) AS n FROM call_reviews').get()?.n,1);
   assert.equal((await post('saveRetentionPolicy',{historyDays:null,contentDays:2})).status,200);
   assert.equal(db.prepare('SELECT count(*) AS n FROM call_reviews').get()?.n,0);
