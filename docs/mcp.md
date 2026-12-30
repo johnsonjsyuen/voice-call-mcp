@@ -50,7 +50,8 @@ rate and total. Free rates return zero. Older calls without a saved rate snapsho
 Use `preview_call` with the intended call inputs. An authorised `profile_id` overrides the line profile,
 which overrides the shared assistant. Each candidate shows the line, provider, mode, model, voice,
 scripted disclosure setting and initial voice context categories. Custom identifiers outside the built-in
-catalogue are masked as `custom`. Dynamic routes show `line: "unknown"` until live availability is checked.
+catalogue are masked as `custom`. Only the owner dashboard shows the phone-book category.
+MCP omits it from every preview candidate and receipt stage. Dynamic routes show `line: "unknown"` until live availability is checked.
 Preview skips credentials, live capacity and callback conflicts. Dialling rechecks the settings and needs
 separate approval. The dashboard’s outgoing routing page previews a destination without extra call context.
 

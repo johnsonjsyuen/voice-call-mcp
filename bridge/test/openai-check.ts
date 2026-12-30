@@ -82,9 +82,9 @@ const ari = new FakeAri();
 const calls = new CallManager(ari as any);
 const server = startMcp(calls,ari as any);
 await once(server,'listening');
-async function tool(name:string,args:object={}) {
+async function tool(name:string,args:object={},accessToken=token) {
   const url = 'http://127.0.0.1:'+(server.address() as {port:number}).port+'/mcp';
-  const res = await fetch(url,{method:'POST',headers:{connection:'close',authorization:'Bearer '+token,accept:'application/json, text/event-stream',
+  const res = await fetch(url,{method:'POST',headers:{connection:'close',authorization:'Bearer '+accessToken,accept:'application/json, text/event-stream',
     'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:args}})});
   const body:any = await res.json();
   assert(!JSON.stringify(body).includes(key));
@@ -147,6 +147,15 @@ try {
   assert.equal(before.candidates[0].voice,'cedar');
   saveSettings({OPENAI_REALTIME_VOICE:'marin'});
   reloadPreferences();
+  const {createMcpClient} = await import('../src/access-store.ts');
+  const {saveContact} = await import('../src/phone-book.ts');
+  const place = createMcpClient(config.dataDir,'Synthetic placement',['calls:place']).token;
+  const read = createMcpClient(config.dataDir,'Synthetic status',['calls:read']).token;
+  const unmatched = await tool('preview_call',dial,place);
+  saveContact({name:'Synthetic contact',kind:'person',numbers:[{number:dial.destination}],note:'synthetic-private-note'});
+  assert.equal(await tool('preview_call',dial,place),unmatched);
+  assert.doesNotMatch(unmatched,/phone_book/);
+  assert(calls.previewCall(dial).candidates[0].context.includes('phone_book'));
   const {call_id} = JSON.parse(await tool('make_call',dial));
   assert.equal(JSON.parse(await tool('get_call_status',{call_id})).setup_receipt,undefined);
   assert.equal(originated,1);
@@ -207,8 +216,18 @@ try {
   assert.equal(receipt.sessionUpdateObserved,true);
   assert.doesNotMatch(JSON.stringify(receipt),/1001|Synthetic call|synthetic-|Desk|wss?:/);
   const row = database().prepare('SELECT metadata FROM call_records WHERE id=?').get(call_id);
-  assert.deepEqual(JSON.parse(String(row?.metadata)).setupReceipt,receipt);
-  const {pruneHistory} = await import('../src/history-schema.ts');
+  const ownerReceipt = JSON.parse(String(row?.metadata)).setupReceipt;
+  assert(ownerReceipt.selected.context.includes('phone_book'));
+  assert(ownerReceipt.sessionSubmitted.context.includes('phone_book'));
+  assert.doesNotMatch(JSON.stringify(receipt),/phone_book/);
+  assert.deepEqual(JSON.parse(await tool('get_call_status',{call_id},read)).setup_receipt,receipt);
+  const {pruneHistory,writeCall} = await import('../src/history-schema.ts');
+  // Persist a second fixture without a directory match and compare the entire receipt.
+  const other = 'call_20260101000000_abcdef';
+  const plain = JSON.parse(unmatched).candidates[0];
+  writeCall(db,{id:other,direction:'outbound',status:'completed',createdAt:new Date().toISOString(),
+    endedAt:new Date().toISOString(),setupReceipt:{selected:plain,sessionSubmitted:plain,sessionUpdateObserved:true}},null);
+  assert.deepEqual(JSON.parse(await tool('get_call_status',{call_id:other},read)).setup_receipt,receipt);
   db.prepare('UPDATE retention_policy SET history_days=1').run();
   pruneHistory(db,Date.now()+2*86400000);
   assert.equal(db.prepare('SELECT metadata FROM call_records WHERE id=?').get(call_id),undefined);

@@ -5,7 +5,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { z } from 'zod';
 import { config, log, maxTimerSeconds, outboundHandoffDefault, realWorldEnabled, transfersEnabled } from './config.ts';
 import type { CallManager } from './calls.ts';
-import { safeReceipt } from './call-setup.ts';
+import { safeReceipt, type SetupReceipt } from './call-setup.ts';
 import { callbackSchema, listCallbacks } from './callbacks.ts';
 import { MENU_LABEL } from './answer-detector.ts';
 import { readOperatorRules } from './operator.ts';
@@ -15,6 +15,19 @@ import { activeMcpClient, authenticateMcpClient, bootstrapMcpClient, onMcpRevoca
 
 const ok = (data: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(data, null, 2) }] });
 const fail = (e: unknown) => ({ isError: true, content: [{ type: 'text' as const, text: `Error: ${(e as Error).message ?? String(e)}` }] });
+// Call scopes do not grant access to directory membership. Filter every
+// candidate and receipt stage without mutating the owner's history.
+function mcpSetup(setup:SetupReceipt['selected']) {
+  return {...setup, context:setup.context.filter(category=>category!=='phone_book')};
+}
+
+function mcpReceipt(value:unknown) {
+  const receipt = safeReceipt(value);
+  if (!receipt) return;
+  return {selected:mcpSetup(receipt.selected), sessionUpdateObserved:receipt.sessionUpdateObserved,
+    sessionSubmitted:receipt.sessionSubmitted && mcpSetup(receipt.sessionSubmitted)};
+}
+
 function buildServer(calls: CallManager, ari: Ari, disconnected: AbortSignal, allowed: (scope: McpScope) => boolean, active: () => boolean, agentId?: string): McpServer {
   const limits = readAgentLimits(config.dataDir,agentId);
   const eventWait = Math.min(config.waitMaxSec, limits.waitSeconds ?? config.waitMaxSec);
@@ -92,7 +105,10 @@ function buildServer(calls: CallManager, ari: Ari, disconnected: AbortSignal, al
     description:'Offline plan only. Dynamic routes show eligible candidates. No call, reservation, approval or readiness check. Always get separate approval before make_call.',
     annotations:{readOnlyHint:true},
     inputSchema:outboundSchema,
-  }, wrap((a:any)=>calls.previewCall(outboundRequest(a))));
+  }, wrap((a:any)=>{
+    const plan = calls.previewCall(outboundRequest(a));
+    return {...plan,candidates:plan.candidates.map(mcpSetup)};
+  }));
 
   if (allowed('calls:place')) s.registerTool('make_call', {
     title: 'Place a phone call with the configured voice agent',
@@ -128,7 +144,7 @@ function buildServer(calls: CallManager, ari: Ari, disconnected: AbortSignal, al
   }, wrap((a: any) => {
     const r = calls.get(a.call_id);
     if (!r) throw new Error(`Unknown call ${a.call_id}`);
-    return { setup_receipt:r.endedAt ? safeReceipt(r.setupReceipt) : undefined, call_id: r.id, status: r.status, gateway: r.gateway, gateway_reason: r.gatewayReason, direction: r.direction, remote_party: r.remoteParty, created_at: r.createdAt, ringing_at: r.ringingAt, answered_at: r.answeredAt, ended_at: r.endedAt, end_reason: r.endReason, screened_count: r.screenedCount, handoff_mode: r.handoffMode, handoff_on_human: r.humanHandoffMode, handoff: readTranscript ? r.handoff : r.handoff && { mode: r.handoff.mode, state: r.handoff.state },
+    return { setup_receipt:r.endedAt ? mcpReceipt(r.setupReceipt) : undefined, call_id: r.id, status: r.status, gateway: r.gateway, gateway_reason: r.gatewayReason, direction: r.direction, remote_party: r.remoteParty, created_at: r.createdAt, ringing_at: r.ringingAt, answered_at: r.answeredAt, ended_at: r.endedAt, end_reason: r.endReason, screened_count: r.screenedCount, handoff_mode: r.handoffMode, handoff_on_human: r.humanHandoffMode, handoff: readTranscript ? r.handoff : r.handoff && { mode: r.handoff.mode, state: r.handoff.state },
       outbound_voicemail: readTranscript ? r.outboundVoicemail : undefined,
       pending_questions: readOperator ? calls.pendingQuestions(r.id).map((q) => ({ question_id: q.id, question: q.question, urgency: q.urgency })) : [] };
   }));
