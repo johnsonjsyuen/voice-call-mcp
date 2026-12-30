@@ -110,3 +110,32 @@ export function history(query = historyRequest.parse({ action: 'history' }), lim
     more: rows.length > limit,
   };
 }
+
+// A call is the unit of review, regardless of how many terminal events were saved.
+const reviewSource = `FROM call_records r JOIN call_content c ON c.call_id=r.id
+  LEFT JOIN call_reviews v ON v.call_id=r.id
+  WHERE r.status='completed' AND r.content_removed_at IS NULL
+    AND (trim(c.summary) <> '' OR json_array_length(c.follow_ups)>0
+      OR trim(json_extract(r.metadata,'$.outcome')) <> '')`;
+
+export function postCallInbox() {
+  const rows = database().prepare(`SELECT r.id, r.created_at AS createdAt, r.direction,
+    coalesce(nullif(r.remote_party,''),CASE WHEN r.direction='outbound' THEN r.destination END) AS number,
+    json_extract(r.metadata,'$.outcome') AS outcome, substr(c.summary,1,301) AS summary,
+    substr(json_extract(c.follow_ups,'$[0]'),1,301) AS followUp, json_array_length(c.follow_ups) AS total
+    ${reviewSource} AND v.call_id IS NULL ORDER BY r.created_at DESC,r.id DESC LIMIT 26`).all();
+  const identify = directoryIndex();
+  return { more: rows.length > 25, rows: rows.slice(0,25).map(row => ({
+    ...row, name: identify(String(row.number ?? '')).name,
+  })) };
+}
+
+export function saveCallReview(id:string, disposition:'reviewed'|'dismissed') {
+  return transaction(db => {
+    const row = db.prepare(`SELECT v.disposition ${reviewSource} AND r.id=?`).get(id);
+    if (!row) throw new Error('This call is no longer available for review.');
+    if (row.disposition && row.disposition !== disposition) throw new Error('This call was already handled.');
+    if (!row.disposition) db.prepare('INSERT INTO call_reviews(call_id,disposition) VALUES (?,?)').run(id,disposition);
+    return { disposition };
+  });
+}

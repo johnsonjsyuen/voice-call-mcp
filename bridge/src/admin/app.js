@@ -1,7 +1,7 @@
 import { reviewCleanup, softwarePanel, storagePanel } from './manager.js';
 import { installPickers } from './picker.js';
 import { $, dateStyle, displayDate, html, values, human, icon, stamp, time, button, link, empty, pill, textArea, input, modal, finder, options } from './view.js';
-import { callTable, voicemailList, callDetails, directory, contactForm, contactInput, contactKind, numberRow, suggestion, tasks, taskDetails, expectForm, expectationData, expectationFields, endTask } from './directory.js';
+import { postCallInbox, callTable, voicemailList, callDetails, directory, contactForm, contactInput, contactKind, numberRow, suggestion, tasks, taskDetails, expectForm, expectationData, expectationFields, endTask } from './directory.js';
 import { calendarPage, calendarEditor, periodFields, periodRow, readCalendar } from './calendar.js';
 import { equipmentEditor, equipmentFields, equipmentData, insertPrefix } from './equipment.js';
 import { routing, phoneNames, routeName, routeResult, ruleEditor, ruleVisibility, readRule } from './routing.js';
@@ -16,7 +16,7 @@ installPickers();
 const setupClaim = globalThis.location?.hash?.startsWith('#setup=') ? location.hash.slice(7) : '';
 if (setupClaim) history.replaceState(null,'',location.pathname);
 const pages = {
-  overview: 'Overview', calls: 'Call history', voicemails: 'Voicemails', tasks: 'Expected calls', contacts: 'Contacts',
+  overview: 'Overview', calls: 'Call history', postCallInbox: 'Post-call inbox', voicemails: 'Voicemails', tasks: 'Expected calls', contacts: 'Contacts',
   routing: 'Call routing', settings: 'Settings',
 };
 const subtitles = {
@@ -282,6 +282,7 @@ async function refresh() {
       else if (section==='storage' && !details.open && $('#storageStatus')) renderLive($('#storageStatus'),storagePanel(settings.manager));
     }
     else if ((page === 'calls' || page === 'voicemails') && $('#results')) await loadCalls();
+    else if (page === 'postCallInbox' && !details.open) await loadInbox();
     else if (page === 'tasks' && !details.open) {
       const current = revision;
       const list = await api('tasks');
@@ -400,6 +401,13 @@ function discard() {
   return !dirty || confirm('Discard your unsaved edits?');
 }
 
+let inboxRequest = 0;
+async function loadInbox() {
+  const seq = ++inboxRequest, current = revision;
+  const data = await api('postCallInbox');
+  if (current === revision && seq === inboxRequest) renderLive(content,postCallInbox(data));
+}
+
 async function navigate(next, force = false, filters = {}) {
   if (!force && !discard()) return;
   if (next==='schedules') { section=next; next='settings'; }
@@ -427,6 +435,7 @@ async function navigate(next, force = false, filters = {}) {
     if (lastStatus) overview(lastStatus);
     return refresh();
   }
+  if (page === 'postCallInbox') return loadInbox();
   if (page === 'voicemails') actions.innerHTML = button('Voicemail settings','goSettings','voicemail','','settings');
   if (page === 'calls' || page === 'voicemails') return searchCalls();
   const data = await api(page==='routing' ? 'settings' : page);
@@ -802,6 +811,16 @@ async function action(name,id,target) {
     case 'removeEntry':
       edited(target.closest('.setting'));
       return target.closest('.entry').remove();
+    case 'reviewed':
+    case 'dismissed': {
+      try {
+        await api('saveCallReview',{id,disposition:name});
+        notify(name === 'reviewed' ? 'Call marked reviewed.' : 'Call dismissed.');
+      } finally {
+        if (page === 'postCallInbox' && signed) await loadInbox();
+      }
+      return;
+    }
     case 'call': {
       const current = revision;
       const data = await api('call',{id});

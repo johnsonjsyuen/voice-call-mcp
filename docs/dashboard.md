@@ -113,3 +113,15 @@ Review old entries before upgrading. Keep your installation files private.
 ## Running from a checkout
 
 [Start the bridge on macOS](local-dashboard.md) with Node 24 and a persistent data directory.
+
+## Post-call inbox
+
+Open **Post-call inbox** to review the latest 25 pending completed calls with a retained
+outcome, summary or follow-up. Older entries appear as you clear the list. Check the
+suggested follow-up against **Call details** before taking any action yourself.
+
+**Mark reviewed** acknowledges the call. **Dismiss** skips it. Both decisions are final,
+apply to the entire call and leave it in history. Neither authorizes or runs a task.
+The first decision wins across dashboard sessions. Repeating it is safe.
+Only the call ID and decision are stored in the schema 9 review table. Removing the call
+or pruning its private content also removes its review. There is no MCP review tool.

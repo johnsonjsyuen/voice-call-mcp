@@ -68,6 +68,7 @@ export function callDetails({ call, gatewayName, carrier, questions, party, legs
       call.outcome === 'voicemail' ? 'The transcript is no longer available.' : human(call.endReason || call.status))) :
       html`${info('Objective', call.objective)}${info('Summary', call.summary)}
         ${info('Outcome', human(call.outcome || call.endReason))}`}
+    ${info('Suggested follow-ups',call.followUps?.join('\n'))}
     ${info(call.direction === 'inbound' ? 'Incoming gateway' : 'Outgoing gateway', [lineName(call.gateway,gatewayName),
       ({fixed:'Preferred gateway',lowest_rate:'Lowest price',primary_tie:'Preferred at this price',unpriced_fallback:'No price available',
         any_available:'Free gateway',preferred_currency:'Preferred gateway for mixed currencies'})[call.gatewayReason]].filter(Boolean).join(' · '))}
@@ -279,4 +280,21 @@ export function suggestion(s, match) {
     ${textArea('Contact note','note',s.note)}${textArea('Number note','numberNote',s.numberNote)}
     <div class="buttons">${button('Dismiss','dismiss',s.id)}<button class="primary">Approve edits</button></div>
   </form>`);
+}
+
+export function postCallInbox({ rows, more }) {
+  const preview = value => value?.length > 300 ? value.slice(0,300) + '…' : value;
+  return html`<p class="muted">Mark reviewed to acknowledge a call or dismiss to skip it. Both remove it from this inbox.
+    Neither approves a task, contacts anyone or changes call history.</p>
+    ${rows.length ? rows.map(row => html`<article class="panel padded stack">
+      <div><h2>${row.name || row.number || 'Withheld'}</h2>
+        <small>${human(row.direction)} · ${stamp(row.createdAt,true)} · ${human(row.outcome || 'completed')}</small></div>
+      ${row.summary ? html`<div>${preview(row.summary)}</div>` : ''}
+      <div><strong>Suggested follow-up</strong>
+        <div>${preview(row.followUp) || 'None recorded'}</div>
+        ${row.total > 1 ? html`<small>${row.total - 1} more in call details</small>` : ''}</div>
+      <div class="row wrap">${button('Mark reviewed','reviewed',row.id,'primary')}
+        ${button('Dismiss','dismissed',row.id)}${link('Call details','call',row.id)}</div>
+    </article>`) : empty('No calls waiting for review.')}
+    ${more ? html`<small>Showing the latest 25. Older calls appear as you clear the inbox.</small>` : ''}`;
 }

@@ -12,7 +12,7 @@ import { equipmentData, extensionSetup } from '../src/admin/equipment.js';
 import { storagePanel } from '../src/admin/manager.js';
 import { deviceStatus, reachable } from '../src/admin/pbx.js';
 import { androidOverview, updateAndroidGateway } from '../src/admin/android-gateway.js';
-import { callTable, tasks, voicemailList } from '../src/admin/directory.js';
+import { postCallInbox, callTable, tasks, voicemailList } from '../src/admin/directory.js';
 
 const dir = testDataDir();
 process.env = {
@@ -220,3 +220,12 @@ assert.doesNotMatch(past,/Deadline/);
 assert.match(String(tasks([{id:'1', number:'1005', status:'open', expires_at:Date.now()+60000}])),/Until /);
 closeStore();
 console.log('PASS dashboard controls, field coverage, escaped caller names, routing labels and defaults');
+
+const reviewMarkup = String(postCallInbox({rows:[{id:'sample', outcome:'confirmed',summary:'<script>',
+  followUp:'<img> & details',total:2}],more:true}));
+assert.match(reviewMarkup,/&lt;script&gt;.*&lt;img&gt; &amp; details/s);
+assert.match(reviewMarkup,/1 more in call details/);
+assert.match(reviewMarkup,/data-do="reviewed" data-id="sample"/);
+assert.match(reviewMarkup,/data-do="dismissed" data-id="sample"/);
+assert.match(reviewMarkup,/Neither approves a task/);
+assert.match(String(postCallInbox({rows:[]})),/No calls waiting/);
