@@ -39,6 +39,7 @@ const request = z.discriminatedUnion('action', [
     user:string.max(80),controlPassword:string.max(160),mediaPassword:string.max(160),confirm:z.boolean().optional(),version:deploymentVersion}),
   z.strictObject({action:z.literal('removeManagedPbx'),confirm:z.boolean()}),
   historyRequest, libraryEdit,
+  z.strictObject({action:z.literal('previewCall'),destination:string.max(40),profileId:string.max(60).optional()}),
   z.strictObject({ action:z.literal('saveVoicemailRead'), id, read:z.boolean() }),
   z.object({ action:z.literal('retentionPolicy') }),
   z.object({ action:z.literal('saveRetentionPolicy'), historyDays:retainedDays, contentDays:retainedDays }),
@@ -197,6 +198,9 @@ export function adminApi(calls: CallManager, ari: Ari) {
           routes: system.gateways.filter(g=>g.incoming).map(g=>({ ...routeView(draft ?? active,g.id,new Date()), name:g.name })),
         };
       }
+      case 'previewCall':
+        try { return calls.previewCall({destination:data.destination,profileId:data.profileId,objective:''}); }
+        catch { throw new InvalidEdit('Check the destination, dialling permissions and assistant settings.'); }
       case 'history': return history(data);
       case 'saveVoicemailRead': return edit(() => saveVoicemailRead(data.id, data.read));
       case 'retentionPolicy': return retentionPolicy();

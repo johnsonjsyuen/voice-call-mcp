@@ -160,7 +160,7 @@ export function selectedProfile(system:PhoneSystem|undefined,line?:string,overri
 }
 
 // Never copy this snapshot to a call record or return it through an API.
-export function resolveSpeech(line?:string,override?:string) {
+export function resolveSpeech(line?:string,override?:string, preview=false) {
   const selected = selectedProfile(config.system,line,override);
   if (!selected) return;
   const library = voiceLibrary();
@@ -169,7 +169,7 @@ export function resolveSpeech(line?:string,override?:string) {
   const account = library.accounts.find(a=>a.id===preset?.providerId);
   if (preset && account?.adapter==='openai') validateOpenAI(preset.model,preset.voice);
   let secret = '';
-  if (account?.mode==='live') {
+  if (!preview && account?.mode==='live') {
     attachKeys(database(),config.dataDir);
     const row = database().prepare(`SELECT secret FROM voice_keys.credentials c JOIN voice_providers v
       ON v.api_key_ref=c.id AND v.id=c.account_id WHERE v.id=?`).get(account.id);
@@ -183,8 +183,8 @@ export function resolveSpeech(line?:string,override?:string) {
     model:preset?.model ?? config.model,voice:preset?.voice ?? config.voice,languageHint:preset?.hint ?? config.languageHint,
     bargeInCancel:preset?.interrupt ?? config.bargeInCancel,outboundGreetWaitMs:preset ? preset.delay*1000 : config.outboundGreetWaitMs,
     costPerMinute:account?.minute ?? config.costPerMinute,costPerTextItem:account?.item ?? config.costPerTextItem,
-    xaiKey:account ? (account.adapter==='xai' ? secret : '') : config.xaiKey,
-    openaiKey:account ? (account.adapter==='openai' ? secret : '') : config.openaiKey,
+    xaiKey:preview ? '' : account ? (account.adapter==='xai' ? secret : '') : config.xaiKey,
+    openaiKey:preview ? '' : account ? (account.adapter==='openai' ? secret : '') : config.openaiKey,
     // A new account's credential must never follow a legacy endpoint override.
     liveUrl:account ? (account.adapter==='openai' ? openaiEndpoint : 'wss://api.x.ai/v1/realtime') : config.liveUrl,mockUrl:config.mockUrl,
   };
