@@ -57,7 +57,11 @@ export interface CallDecision {
   transferName?: string;
 }
 
+export type CallMode = 'conversation' | 'playback' | 'listen';
+
 export interface CallRecord {
+  callMode?: CallMode;
+  afterPlayback?: 'cold' | 'hangup';
   id: string;
   direction: 'outbound' | 'inbound';
   gateway?: GatewayId;
@@ -134,6 +138,8 @@ export const NOANSWER_CAUSES = new Set([18, 19, 20]);
 export const TERMINAL: CallStatus[] = ['completed', 'failed', 'busy', 'no_answer', 'rejected'];
 
 export interface Runtime {
+  announcement?: string | Buffer;
+  openingComplete?: boolean;
   speech?: import('./profiles.ts').Speech;
   answerWait?: () => void;      // set while an inbound call is ringing before the answer delay ends
   abandoned?: boolean;          // caller hung up during the answer delay

@@ -76,7 +76,7 @@ docker exec "$bridge" sh -ec '
   node --version
   node test/sip-ua.ts register
   node test/sip-ua.ts echo
-  node test/e2e.ts
+  TEST_CALL_MODES=1 node test/e2e.ts
   node test/inbound-hangup.ts
   node test/inbound-delay.ts
 '

@@ -21,7 +21,7 @@ The tool descriptions the server sends are the authoritative reference; this pag
 | Tool | Arguments | What it does |
 |---|---|---|
 | `preview_call` | Same as `make_call` without `confirm` | Offline plan for clients with `calls:place`. No approval, call, task or line reservation. |
-| `make_call` | `destination`, `objective`, `confirm`, optional `instructions`, `conversation_context`, `context_pack`, `contact`, `callee_is_owner`, `maximum_duration`, `language`, `greeting_id`, `handoff`, `handoff_on_human`, `menu_choices`, `callback`, `outbound_voicemail` | Places a call. `confirm` must be `true`, and only after the user approved this call. `destination` is an allowed extension or, with real-world dialling on, a `+E.164` number. Returns `call_id` and the [gateway](configuration.md#mcp-gateway-policy) for real-world calls |
+| `make_call` | `destination`, `objective`, `confirm`, optional [call mode and announcement](#outbound-call-modes), `instructions`, `conversation_context`, `context_pack`, `contact`, `callee_is_owner`, `maximum_duration`, `language`, `greeting_id`, `handoff`, `handoff_on_human`, `menu_choices`, `callback`, `outbound_voicemail` | Places a call. `confirm` must be `true`, and only after the user approved this call. `destination` is an allowed extension or, with real-world dialling on, a `+E.164` number. Returns `call_id` and the [gateway](configuration.md#mcp-gateway-policy) for real-world calls |
 | `list_callbacks` | none | Numbers, task IDs, claim and status. Times are Unix milliseconds. Excludes private task details |
 | `close_callback` | `task_id`, `status` | With owner approval, mark a task `completed` or `cancelled`. Stops any active AI session using its details |
 | `get_call_status` | `call_id` | Status (`queued`, `ringing`, `answered`, `completed`, `failed`, `busy`, `no_answer`, `rejected`), timings, `end_reason`, handoff state |
@@ -57,9 +57,57 @@ separate approval. The dashboard’s outgoing routing page previews a destinatio
 
 For ended outbound calls, `get_call_status` (`calls:read`) and dashboard history show the setup receipt.
 `setup_receipt.selected` captures dial-time choices. `sessionSubmitted` appears only when the bridge sent
-the initial conversational session configuration. `sessionUpdateObserved` records a session update event.
+the initial conversation or listening configuration. Playback leaves this field empty. `sessionUpdateObserved` records a session update event.
 Neither proves disclosure playback or provider-side model resolution. The receipt follows call history
 retention. Existing call content and transcript permissions still apply separately.
+
+### Outbound call modes
+
+Use the same `call_mode` in `preview_call` and `make_call`. The separate `mode` field still identifies
+the configured live or mock provider. Obtain approval for the destination, message and any transfer
+before setting `confirm: true`. Inbound calls are unchanged.
+
+| `call_mode` | What happens on answer | When the recipient speaks |
+|---|---|---|
+| `conversation` (default) | Starts the configured interactive agent | The agent can reply and use its tools |
+| `playback` | Plays one approved announcement, then hangs up or transfers | The bridge ignores speech and opens no realtime session |
+| `listen` | Opens a transcription session with an optional announcement | The bridge records caller transcripts, discards generated audio and ignores model tool calls |
+
+For a recorded announcement followed by a direct transfer, preview this synthetic example with an
+allowed test extension and a locally installed recording.
+
+```json
+{
+  "destination": "1003",
+  "objective": "Play the approved welcome and connect the owner",
+  "call_mode": "playback",
+  "recording_id": "welcome",
+  "after_playback": "cold"
+}
+```
+
+- Install approved recordings in the bridge's `DATA_DIR/recordings/` (normally `/data/recordings/`).
+  Use raw mono 8 kHz G.711 μ-law without a header, 100 ms to 120 seconds. For example,
+  `ffmpeg -i welcome.wav -ac 1 -ar 8000 -f mulaw welcome.ulaw`. The ID is the filename without
+  `.ulaw`, using 1–64 ASCII letters, digits, underscores or hyphens. Keep this directory trusted.
+  Clients with placement permission can select any installed recording by ID.
+- Alternatively supply `announcement` with 1–1000 characters of literal text. Both this and any
+  enabled disclosure require [local Kokoro](configuration.md#local-scripted-speech-for-openai)
+  in playback and listen modes, including with xAI. The disclosure plays first. Missing configuration
+  or invalid recordings block dialling. A failed opening ends the call without a conversational fallback.
+- Playback requires exactly one source. `after_playback` defaults to `hangup`. Use `cold` only with
+  `calls:control` and an enabled cold transfer target. The bridge waits for Asterisk to confirm playback.
+  This confirms media delivery to Asterisk, not who answered or whether they heard it. A voicemail
+  system or automated menu can answer. An unanswered transfer ends the call. Configured hold audio
+  and connection tones still apply.
+- Listen starts sending audio to the provider after any disclosure. Provider charges can apply.
+  Read `get_call_transcript` with `calls:transcript`. With `calls:control`, use `say` (local Kokoro),
+  `handoff_call` with `mode: "cold"`, or `hang_up`. A missed transfer returns to listening. The
+  separate `listen_call` tool invites the owner onto an interactive call.
+- Playback and listen keep the duration limit. Caller speech cannot interrupt local announcements.
+  They skip automatic greetings and agent prompts. Omit callbacks, agent handoffs, menu navigation,
+  voicemail options and saved greetings. Neither mode supports `update_call_context` or a switch to
+  conversation mid-call. The normal call-start webhook still receives its configured context.
 
 ### Fields of `make_call`
 
@@ -136,7 +184,7 @@ no access.
 
 ### `say`
 
-Speaks the supplied text on an answered call using xAI's `force_message` or
+In conversation mode, speaks the supplied text on an answered call using xAI's `force_message` or
 [local Kokoro for OpenAI](configuration.md#local-scripted-speech-for-openai).
 Neither path asks the conversational model to rephrase a line. Use it when the wording matters (a number,
 a name, a correction). To change how the agent behaves, use `update_call_context` instead.

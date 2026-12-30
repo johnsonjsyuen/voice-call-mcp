@@ -53,7 +53,7 @@ export type Script = {
 
 // Only a matching Asterisk boundary completes the line. A flush, stale
 // boundary, changed leg, timeout or socket loss must never count as delivery.
-export async function playScript(rt:Runtime,text:string,interruptible:boolean,beforePlay?:()=>boolean):Promise<boolean> {
+export async function playScript(rt:Runtime,source:string | Buffer,interruptible:boolean,beforePlay?:()=>boolean):Promise<boolean> {
   const media = rt.media, leg = rt.handoff;
   if (!media || rt.script || rt.play.playing || rt.ended || rt.ending || rt.muted) throw new Error('Script playback unavailable.');
   const controller = new AbortController();
@@ -68,7 +68,7 @@ export async function playScript(rt:Runtime,text:string,interruptible:boolean,be
     rt.media===media && rt.handoff===leg && media.open!==false;
   let timer:NodeJS.Timeout|undefined;
   try {
-    const audio = await renderLine(text,signal);
+    const audio = typeof source === 'string' ? await renderLine(source,signal) : source;
     if (signal.aborted || !valid() || (beforePlay && !beforePlay())) throw new Error();
     // Keep at most about a second ahead of Asterisk even for long scripts.
     timer = setTimeout(()=>controller.abort('timeout'),audio.length/8+5000);

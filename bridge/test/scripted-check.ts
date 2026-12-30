@@ -1,5 +1,6 @@
 // Real MCP and Realtime sockets on loopback, fake Asterisk and Kokoro.
 import assert from 'node:assert/strict';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { EventEmitter, once } from 'node:events';
 import { createServer } from 'node:http';
 import { setTimeout as wait } from 'node:timers/promises';
@@ -109,7 +110,8 @@ async function scenario(incoming:boolean,extra:object,run:(f:{
     } else {
       const result = await tool('make_call',{destination:'1001',objective:'Synthetic',confirm:true,...extra});
       assert.match(result,/call_id/);
-      const id = JSON.parse(result).call_id;
+      const {call_id:id,call_mode} = JSON.parse(result);
+      assert.equal(call_mode,'call_mode' in extra ? extra.call_mode : 'conversation');
       ari.emit('event',{type:'StasisStart',args:['outbound',id],channel:{id:'out-'+id}});
     }
     await until(()=>!!ari.mediaId,'media setup');
@@ -117,9 +119,14 @@ async function scenario(incoming:boolean,extra:object,run:(f:{
     media.callId = ari.mediaId;
     calls.attachMedia(media as any);
     media.emit('start');
+    if ('call_mode' in extra && extra.call_mode==='playback') {
+      await run({ari,media,calls,id:ari.mediaId,sent:[],send:()=>assert.fail('Unexpected voice session'),tool});
+      assert.equal(sessions.length,before,'playback never opens a provider socket');
+      return;
+    }
     await until(()=>!!sessions[before]?.sent.length,'session');
     const {ws,sent} = sessions[before];
-    const send = (event:object)=>ws.send(JSON.stringify(event));
+    const send = (event:object)=>ws.send(Buffer.isBuffer(event) ? event : JSON.stringify(event));
     await run({ari,media,calls,id:ari.mediaId,sent,send,tool});
   } finally {
     await calls.shutdown();
@@ -129,6 +136,146 @@ async function scenario(incoming:boolean,extra:object,run:(f:{
 const transcript = (text:string)=>({type:'conversation.item.input_audio_transcription.completed',transcript:text});
 try {
   config.greetings=[{id:'hello',language:'en',direction:'outbound',text:'Exact greeting.'}];
+  const clip = tone(720,300);
+  mkdirSync(config.dataDir+'/recordings',{recursive:true});
+  writeFileSync(config.dataDir+'/recordings/approved.ulaw',clip);
+  writeFileSync(config.dataDir+'/recordings/silent.ulaw',silence(200));
+  writeFileSync(config.dataDir+'/recordings/short.ulaw',tone(500,80));
+  {
+    const ari = new Ari();
+    const calls = new CallManager(ari as any);
+    const playback = {destination:'1001',objective:'Synthetic',confirm:true,callMode:'playback',recordingId:'approved'} as const;
+    const plan = calls.previewCall(playback);
+    assert.equal(plan.call_mode,'playback');
+    assert.equal(plan.after_playback,'hangup');
+    assert.deepEqual(plan.candidates[0].context,[]);
+    assert(!JSON.stringify(plan).includes('approved'));
+    for (const invalid of [
+      {confirm:false}, {recordingId:undefined}, {recordingId:'../approved'}, {recordingId:'missing'},
+      {recordingId:'silent'}, {recordingId:'short'}, {announcement:'Conflicting line.'}, {callMode:'conversation'}, {handoffOnHuman:'cold'},
+      {callMode:'listen',afterPlayback:'cold'}, {afterPlayback:'cold',calleeIsOwner:true},
+    ] as const) await assert.rejects(calls.makeCall({...playback,...invalid}));
+    const modes = config.handoffAllowedModes;
+    config.handoffAllowedModes=[];
+    await assert.rejects(calls.makeCall({...playback,afterPlayback:'cold'}));
+    config.handoffAllowedModes=modes;
+    delete process.env.KOKORO_PORT;
+    await assert.rejects(calls.makeCall(playback),'the configured disclosure requires a renderer');
+    process.env.KOKORO_PORT=String(port(renderer));
+    assert.equal(ari.originated.length,0);
+    await calls.shutdown();
+  }
+  await scenario(false,{call_mode:'playback',recording_id:'approved'},async ({media,ari,id,calls})=>{
+    await until(()=>media.boundaries.length===1,'local disclosure');
+    assert.deepEqual(lines,['Synthetic outbound.']);
+    media.ack();
+    await until(()=>media.boundaries.length===2,'recording');
+    assert.deepEqual(Buffer.concat(media.chunks.slice(1)),clip);
+    await assert.rejects(calls.say(id,'Unexpected.'));
+    await assert.rejects(calls.handoff(id,{mode:'cold'}));
+    media.emit('audio',audio);
+    media.ack('stale');
+    await wait(40);
+    assert.equal(media.flushes,0);
+    assert.equal(ari.hung.length,0);
+    media.ack();
+    await until(()=>ari.hung.includes('out-'+id),'playback hangup');
+    assert.equal(calls.get(id)?.endReason,'playback_complete');
+  });
+  await scenario(false,{call_mode:'listen',recording_id:'approved'},async ({media,sent,send,calls,id,ari})=>{
+    await until(()=>media.boundaries.length===1,'listen disclosure');
+    media.emit('audio',audio);
+    await wait(40);
+    assert(!sent.some(e=>e.type==='input_audio_buffer.append'));
+    media.ack();
+    await until(()=>media.boundaries.length===2,'listen announcement');
+    media.emit('audio',audio);
+    await until(()=>sent.some(e=>e.type==='input_audio_buffer.append'),'listen during announcement');
+    send({type:'input_audio_buffer.speech_started'});
+    send(transcript('Synthetic interruption.'));
+    await until(()=>calls.get(id)!.transcript.some(t=>t.role==='caller'),'monitor during recording');
+    assert.equal(media.flushes,0);
+    media.ack();
+    assert.equal(ari.hung.length,0);
+  });
+  config.disclosureGreeting=false;
+  delete process.env.KOKORO_PORT;
+  await scenario(false,{call_mode:'playback',recording_id:'approved',after_playback:'cold'},async ({media,ari,id,tool})=>{
+    await until(()=>media.boundaries.length===1,'recording without renderer');
+    assert.deepEqual(Buffer.concat(media.chunks),clip);
+    await tool('hang_up',{call_id:id});
+    media.ack();
+    await wait(40);
+    assert.equal(ari.originated.length,1,'late acknowledgement cannot transfer a cancelled call');
+    assert.equal(media.flushes,1);
+  });
+  process.env.KOKORO_PORT=String(port(renderer));
+  fail=true;
+  await scenario(false,{call_mode:'playback',announcement:'Approved line.',after_playback:'cold'},async ({media,ari,calls,id})=>{
+    await until(()=>ari.hung.includes('out-'+id),'failed announcement');
+    assert.equal(calls.get(id)?.endReason,'script_playback_failed');
+    assert.equal(ari.originated.length,1);
+    assert.equal(media.chunks.length,0);
+  });
+  fail=false;
+  for (const answered of [true,false]) {
+    await scenario(false,{call_mode:'playback',announcement:'Approved line.',after_playback:'cold'},async ({media,ari,calls,id})=>{
+      await until(()=>media.boundaries.length===1,'announcement');
+      assert.deepEqual(lines,['Approved line.']);
+      assert.equal(ari.originated.length,1);
+      media.ack();
+      await until(()=>ari.originated.length===2,'cold transfer');
+      assert.equal(calls.get(id)?.handoff?.mode,'cold');
+      const channel={id:ari.originated[1]};
+      if (answered) {
+        ari.emit('event',{type:'StasisStart',args:['handoff',id],channel});
+        await until(()=>calls.get(id)?.handoff?.state==='connected','owner connected');
+      } else {
+        ari.emit('event',{type:'ChannelDestroyed',cause:19,channel});
+        await until(()=>ari.hung.includes('out-'+id),'unanswered transfer ends playback call');
+      }
+      assert.equal(media.boundaries.length,1);
+    });
+  }
+  for (const provider of ['openai','xai']) {
+    config.voiceProvider=provider;
+    await scenario(false,{call_mode:'listen'},async ({media,ari,calls,id,send,sent,tool})=>{
+      const session=sent[0].session;
+      assert.deepEqual(session.tools,[]);
+      assert(!session.instructions.includes('Synthetic'));
+      if (provider==='openai') assert.equal(session.audio.input.turn_detection.create_response,false);
+      media.emit('audio',audio);
+      await until(()=>sent.some(e=>e.type==='input_audio_buffer.append'),'caller audio');
+      send({type:'response.created'});
+      send({type:'response.output_audio.delta',item_id:'unwanted',delta:audio.toString('base64')});
+      send(audio);
+      const action={type:'function_call',call_id:'ignore',name:'end_call',arguments:'{}'};
+      send({...action,type:'response.function_call_arguments.done'});
+      send({type:'response.done',response:{status:'completed',output:[action]}});
+      send(transcript('Synthetic caller.'));
+      await until(()=>calls.get(id)!.transcript.some(t=>t.role==='caller' && t.text==='Synthetic caller.'),'listen transcript');
+      assert.equal(media.chunks.length,0);
+      assert.equal(ari.hung.length,0);
+      await assert.rejects(calls.handoff(id,{mode:'warm'}));
+      assert.throws(()=>calls.updateContext(id,{instructions:'Speak now.'}));
+      const reply=tool('say',{call_id:id,text:'Operator line.'});
+      await until(()=>media.boundaries.length===1,'operator line');
+      media.ack();
+      assert.equal(JSON.parse(await reply).said,'Operator line.');
+      assert.deepEqual(lines,['Operator line.']);
+      await calls.handoff(id,{mode:'cold'});
+      await until(()=>ari.originated.length===2,'silent operator transfer');
+      ari.emit('event',{type:'ChannelDestroyed',cause:19,channel:{id:ari.originated[1]}});
+      await until(()=>calls.get(id)?.handoff?.state==='failed','unanswered operator transfer');
+      send(transcript('Still here.'));
+      await until(()=>calls.get(id)!.transcript.some(t=>t.text==='Still here.'),'listening resumed');
+      assert(!ari.hung.includes('out-'+id));
+      assert.equal(media.boundaries.length,1);
+      assert(!sent.some(e=>['response.create','conversation.item.create'].includes(e.type)));
+    });
+  }
+  config.voiceProvider='openai';
+  config.disclosureGreeting=true;
   await scenario(false,{greeting_id:'hello'},async ({media,id,sent,send,tool,calls})=>{
     await until(()=>media.boundaries.length===1,'disclosure');
     assert.deepEqual(lines,['Synthetic outbound.']);
@@ -292,4 +439,4 @@ try {
   renderer.close();
   closeStore();
 }
-console.log('PASS local scripts, inbound and outbound disclosure, saved greeting, MCP say, interruptions, voicemail, menus, warm and cold handoff');
+console.log('PASS playback, listen, local scripts, inbound and outbound disclosure, saved greeting, MCP say, interruptions, voicemail, menus, warm and cold handoff');
