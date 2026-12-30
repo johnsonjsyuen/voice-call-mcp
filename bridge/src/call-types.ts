@@ -102,6 +102,7 @@ export interface CallRecord {
   textItems: number;
   bargeIns: number;
   estimatedCostUsd: number | null;
+  setupReceipt?: import('./call-setup.ts').SetupReceipt;
   sessionContext?: { chars: number; has_default_profile: boolean; has_default_instructions: boolean; has_context_pack: boolean; has_conversation_context: boolean; prompt_source?: string; prompt_hash?: string; persona_name?: string; has_persona?: boolean; has_ai_honesty_guardrail?: boolean; has_privacy_rules?: boolean; has_contact?: boolean; callee_is_owner?: boolean; has_non_owner_rule?: boolean };
 }
 

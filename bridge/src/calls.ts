@@ -10,12 +10,13 @@ import { readAgentLimits } from './access-store.ts';
 import { Handoffs } from './handoff.ts';
 import { findContact, phoneBookSection, suggestContact } from './phone-book.ts';
 import { previewSchedule } from './schedules.ts';
-import { claimCallback, closeCallback as closeTask, finishCallback, hasActiveCallback, pendingCallback, prepareCallback, type CallbackRequest } from './callbacks.ts';
+import { describeSetup } from './call-setup.ts';
+import { callbackData, claimCallback, closeCallback as closeTask, finishCallback, hasActiveCallback, pendingCallback, prepareCallback, type CallbackRequest } from './callbacks.ts';
 import { Screening } from './screening.ts';
 import { CallStore } from './call-store.ts';
 import { maintenanceLocked } from './maintenance.ts';
-import { carrierEstimate } from './rates.ts';
-import { availableGateways, chooseGateway, gatewayCurrency, screeningFor, type GatewayId, type Gateway } from './gateways.ts';
+import { carrierEstimate, lookupRate } from './rates.ts';
+import { eligibleGateways, fixedGateway, availableGateways, chooseGateway, gatewayCurrency, screeningFor, type GatewayId, type Gateway } from './gateways.ts';
 import { assertHandoffModeAllowed, callDurationLimit, config, log, maxTimerSeconds, outboundHandoffDefault, transfersEnabled, type HandoffMode } from './config.ts';
 import {
   BUSY_CAUSES, NOANSWER_CAUSES, TERMINAL, type Runtime, type CallStatus, type HandoffInfo,
@@ -57,7 +58,7 @@ interface MakeCallRequest {
 type NewCall = Pick<CallRecord, 'direction' | 'destination' | 'remoteParty' | 'objective' | 'instructions' |
   'conversationContext' | 'contextPack' | 'contact' | 'calleeIsOwner' | 'maxDurationSec' | 'language' |
   'greetingId' | 'humanHandoffMode' | 'gateway' | 'gatewayReason' | 'carrierRate' | 'callerInfo' | 'contactId' |
-  'handoffMode' | 'voicemail' | 'decision'>;
+  'handoffMode' | 'voicemail' | 'decision' | 'setupReceipt'>;
 
 type PhoneRing = { record:CallRecord; speech?:Speech; profileId?:string; expires:NodeJS.Timeout };
 
@@ -318,15 +319,16 @@ export class CallManager extends EventEmitter {
 
   idleForUpdate(): boolean { return !this.stopping && this.inboundInFlight === 0 && !this.pendingRings.size && this.activeCount() === 0; }
 
-  private gatewayBusy(line: Gateway): boolean {
-    const count = [...this.calls.values()].filter(r => r.rec.gateway === line.id && ACTIVE.includes(r.rec.status)).length +
-      [...this.pendingRings.values()].filter(r => r.record.gateway === line.id).length;
-    return count >= (line.limits?.simultaneous ?? 1);
+  gatewayOccupancy(id: string): number {
+    return [...this.calls.values()].filter(r => r.rec.gateway === id && ACTIVE.includes(r.rec.status)).length +
+      [...this.pendingRings.values()].filter(r => r.record.gateway === id).length;
   }
 
-  async makeCall(p: MakeCallRequest): Promise<CallRecord> {
-    if (this.stopping) throw new Error('Bridge is shutting down');
-    if (p.confirm !== true) throw new Error(`Not dialled: set confirm=true only after ${config.ownerName} has approved this specific call.`);
+  private gatewayBusy(line: Gateway): boolean {
+    return this.gatewayOccupancy(line.id) >= (line.limits?.simultaneous ?? 1);
+  }
+
+  private outboundInputs(p:MakeCallRequest) {
     if (maintenanceLocked()) throw new Error('Bridge is paused for an update.');
     if (p.maxDurationSec !== undefined && (!Number.isInteger(p.maxDurationSec) || p.maxDurationSec < 0 || p.maxDurationSec > maxTimerSeconds)) {
       throw new Error(`Choose a whole number of seconds from 0 to ${maxTimerSeconds} for the call duration.`);
@@ -341,19 +343,78 @@ export class CallManager extends EventEmitter {
     const handoffMode = p.handoff ?? outboundHandoffDefault();
     assertHandoffModeAllowed(handoffMode);
     let dest = p.destination.trim();
+    if (/^\d{2,6}$/.test(dest)) {
+      if (!config.allowedExtensions.includes("*") && !config.allowedExtensions.includes(dest)) throw new Error(`Extension ${dest} is not in ALLOWED_EXTENSIONS (${config.allowedExtensions.join(', ')}).`);
+    } else if (/^\+?[\d\s\-().]{7,25}$/.test(dest) && dest.replace(/\D/g, '').length >= 7) {
+      dest = dest.replace(/[\s\-().]/g, '');
+    } else throw new Error(`Invalid destination "${dest}". Use a local extension such as ${config.allowedExtensions[0] ?? '1001'}.`);
+    return { dest, humanMode, handoffMode, internal:/^\d{2,6}$/.test(dest) };
+  }
+
+  private checkOutboundContext(p:MakeCallRequest,dest:string) {
+    if (p.handoffOnHuman && dest === config.handoffTarget) throw new Error('The destination is already the handoff phone.');
+    const contextLimit = Math.min(config.maxPackChars,readAgentLimits(config.dataDir,p.agentId).contextChars ?? config.maxPackChars);
+    if ((p.contextPack?.length ?? 0) + (p.conversationContext?.length ?? 0) > contextLimit) throw new Error(`Context too large (max ${contextLimit} characters in conversation_context + context_pack).`);
+  }
+
+  private outboundSetup(p:MakeCallRequest, dest:string, gateway?:string, limits?:Gateway['limits'], preview=false) {
+    const speech = resolveSpeech(gateway,p.profileId,preview);
+    if (speech?.profile.agentId && speech.profile.agentId!==p.agentId) throw new Error('This client cannot place calls as that assistant.');
+    const voice = speech ?? config;
+    const language = p.language === undefined ? voice.languages.defaults.outbound : voice.languages.check(p.language);
+    if (voice.voiceProvider==='openai' && voice.disclosureGreeting && !voice.disclosure.trim())
+      throw new Error('Enter an outbound disclosure before dialling.');
+    if (voice.voiceProvider==='openai' && !rendererPort() && (voice.disclosureGreeting || voice.greetings.length || p.outboundVoicemail))
+      throw new Error('Configure local Kokoro for OpenAI scripted disclosure, saved greetings or outbound voicemail.');
+    const voicemail = p.outboundVoicemail && approveOutboundMessage(p.outboundVoicemail, gateway);
+    const contact = findContact(dest);
+    const maxDurationSec = callDurationLimit(p.maxDurationSec ?? limits?.defaultSeconds ?? config.defaultCallSeconds,
+      limits?.maxSeconds, config.maxCallSeconds);
+    const greetings = !!greetingChoices(voice.greetings,'outbound',language,p.greetingId).length;
+    const selected = describeSetup(gateway,voice,p,this.guidance(speech),contact,greetings);
+    return { selected, speech, language, voicemail, contact, maxDurationSec };
+  }
+
+  private guidance(speech?:Speech) {
+    return speech ? {instructions:speech.profile.standing, profile:speech.profile.owner} : this.defaults;
+  }
+
+  previewCall(p:MakeCallRequest) {
+    try {
+      const {dest,internal} = this.outboundInputs(p);
+      this.checkOutboundContext(p,dest);
+      if (p.callback) callbackData(dest,p.objective,p.callback);
+      const policy = config.gateways;
+      const dynamic = !internal && policy.mode !== 'fixed';
+      const lines = internal ? [undefined] : !dynamic ? [fixedGateway(dest,config)] :
+        eligibleGateways(dest,config).filter(line=>policy.mode==='any' || line.id===policy.fallback || lookupRate(line,dest));
+      if (!lines.length) throw new Error();
+      // Validate every possible assistant, including its client assignment.
+      // Never probe or reserve a line. A dynamic route may change at dial time.
+      const candidates = lines.map(line=>this.outboundSetup(p,dest,line?.id,line?.limits,true).selected);
+      return { stage:'plan', route:internal ? 'internal' : config.gateways.mode,
+        line:dynamic ? 'unknown' : candidates[0].line, candidates };
+    } catch {
+      // Validators may quote private input in their errors.
+      throw new Error('Cannot preview this setup. Check the destination, permissions, profile and call options.');
+    }
+  }
+
+  async makeCall(p: MakeCallRequest): Promise<CallRecord> {
+    if (this.stopping) throw new Error('Bridge is shutting down');
+    if (p.confirm !== true) throw new Error(`Not dialled: set confirm=true only after ${config.ownerName} has approved this specific call.`);
+    const {dest,humanMode,handoffMode,internal} = this.outboundInputs(p);
     let endpoint: string;
     let gateway: GatewayId | undefined;
     let limits: Gateway['limits'];
     let gatewayReason: CallRecord['gatewayReason'];
     let carrierRate: CallRecord['carrierRate'];
-    if (/^\d{2,6}$/.test(dest)) {
-      if (!config.allowedExtensions.includes("*") && !config.allowedExtensions.includes(dest)) throw new Error(`Extension ${dest} is not in ALLOWED_EXTENSIONS (${config.allowedExtensions.join(', ')}).`);
+    if (internal) {
       // Provider accounts use the same dialplan and concurrency guard as transfers.
       const provider = config.system ? config.system.extensions.find(e => e.number === dest)?.providerId
         : dest === '1006' && config.siperbEnabled;
       endpoint = provider ? `Local/${dest}@from-internal/n` : `PJSIP/${dest}`;
-    } else if (/^\+?[\d\s\-().]{7,25}$/.test(dest) && dest.replace(/\D/g, '').length >= 7) {
-      dest = dest.replace(/[\s\-().]/g, '');
+    } else {
       const policy = config.gateways;
       const available = await availableGateways(dest, config, this.ari);
       if (maintenanceLocked()) throw new Error('Bridge is paused for an update.');
@@ -369,28 +430,14 @@ export class CallManager extends EventEmitter {
       // phones or redirected before the bridge answers.
       endpoint = policy.managed ? `Local/${dest.slice(1)}@to-line-${line.id}/n` :
         `PJSIP/${gwDialString(dest, line.dialFormat,line)}@${line.endpoint}`;
-    } else throw new Error(`Invalid destination "${dest}". Use a local extension such as ${config.allowedExtensions[0] ?? '1001'}.`);
-    if (humanMode && dest === config.handoffTarget) throw new Error('The destination is already the handoff phone.');
-    const contextLimit = Math.min(config.maxPackChars,readAgentLimits(config.dataDir,p.agentId).contextChars ?? config.maxPackChars);
-    if ((p.contextPack?.length ?? 0) + (p.conversationContext?.length ?? 0) > contextLimit) throw new Error(`Context too large (max ${contextLimit} characters in conversation_context + context_pack).`);
+    }
+    this.checkOutboundContext(p,dest);
     if (this.activeCount() >= config.maxConcurrent) throw new Error(`Too many active calls (limit ${config.maxConcurrent}).`);
     if (!this.ari.connected) throw new Error('Asterisk ARI is not connected.');
 
-    const speech = resolveSpeech(gateway,p.profileId);
-    if (speech?.profile.agentId && speech.profile.agentId!==p.agentId) throw new Error('This client cannot place calls as that assistant.');
-    const voice = speech ?? config;
-    const language = p.language === undefined ? voice.languages.defaults.outbound : voice.languages.check(p.language);
-    if (voice.voiceProvider==='openai' && voice.disclosureGreeting && !voice.disclosure.trim())
-      throw new Error('Enter an outbound disclosure before dialling.');
-    if (voice.voiceProvider==='openai' && !rendererPort() && (voice.disclosureGreeting || voice.greetings.length || p.outboundVoicemail))
-      throw new Error('Configure local Kokoro for OpenAI scripted disclosure, saved greetings or outbound voicemail.');
-    const voicemail = p.outboundVoicemail && approveOutboundMessage(p.outboundVoicemail, gateway);
-    if (p.greetingId !== undefined) greetingChoices(voice.greetings, 'outbound', language, p.greetingId);
-    const contact = findContact(dest);
-    const maxDurationSec = callDurationLimit(p.maxDurationSec ?? limits?.defaultSeconds ?? config.defaultCallSeconds,
-      limits?.maxSeconds, config.maxCallSeconds);
+    const {selected,speech,language,voicemail,contact,maxDurationSec} = this.outboundSetup(p,dest,gateway,limits);
     const rt = this.newRuntime({
-      direction: 'outbound', gateway, gatewayReason, carrierRate, destination: dest, remoteParty: dest, objective: p.objective,
+      direction: 'outbound', setupReceipt:{selected}, gateway, gatewayReason, carrierRate, destination: dest, remoteParty: dest, objective: p.objective,
       language, greetingId: p.greetingId, humanHandoffMode: humanMode,
       instructions: p.instructions ?? '', conversationContext: p.conversationContext ?? '', contextPack: p.contextPack ?? '', contact: p.contact ?? '', calleeIsOwner: p.calleeIsOwner === true,
       maxDurationSec,handoffMode,contactId:contact?.id,
@@ -1179,6 +1226,7 @@ export class CallManager extends EventEmitter {
     const voice = rt.speech ?? config;
     const live = voice.mode === 'live';
     const provider = voiceProvider(voice);
+    const connection = {voiceProvider:voice.voiceProvider, mode:voice.mode, model:voice.model};
     const grok = provider.create(rt.rec.id);
     rt.grok = grok;
     if (!rt.rec.voicemail) {
@@ -1227,6 +1275,12 @@ export class CallManager extends EventEmitter {
       has_conversation_context: !!rt.rec.conversationContext && ins.includes(rt.rec.conversationContext),
     };
     grok.send({ type: 'session.update', session: sc });
+    const receipt = rt.rec.setupReceipt;
+    if (receipt && grok.open && !receipt.sessionSubmitted) {
+      receipt.sessionSubmitted = describeSetup(rt.rec.gateway,
+        {...connection,voice:sc.voice,disclosureGreeting:voice.disclosureGreeting},
+        rt.rec,this.guidance(rt.speech),rt.phoneMatch,!!rt.greetingChoices);
+    }
     if (rt.rec.voicemail) return startVoicemail(rt, this.ari, this.records, () => void this.hangupCaller(rt));
     if (opening === 'private') { rt.disclosed = true; return; }
     if (opening === 'callback') {
@@ -1344,7 +1398,9 @@ export class CallManager extends EventEmitter {
     if (rt.script && !rt.script.interruptible && ev.type?.startsWith('input_audio_buffer.')) return;
     if (rt.greetingChoices && rt.disclosed && /^response\.(output_)?audio/.test(ev.type)) return;
     switch (ev.type) {
-      case 'session.updated': return;
+      case 'session.updated':
+        if (rt.rec.setupReceipt?.sessionSubmitted) rt.rec.setupReceipt.sessionUpdateObserved = true;
+        return;
       case 'response.created':
         rt.responseActive = true; rt.respHadAudio = false; rt.respCount++;
         if (rt.muted) rt.grok?.send({ type: 'response.cancel' }); // monitored: never let her answer
@@ -1736,7 +1792,7 @@ export class CallManager extends EventEmitter {
   private buildInstructions(rt: Runtime): string {
     const r = rt.rec;
     const voice = rt.speech ?? config;
-    const d = rt.speech ? {instructions:rt.speech.profile.standing,profile:rt.speech.profile.owner} : this.defaults;
+    const d = this.guidance(rt.speech);
     const tpl = rt.baseTemplate ?? (rt.baseTemplate = loadBaseTemplate());
     const now = new Date().toLocaleString('en-GB', { timeZone: config.timezone, dateStyle: 'full', timeStyle: 'short' });
     const sections: PromptSections = {

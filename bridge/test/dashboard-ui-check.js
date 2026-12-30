@@ -10,7 +10,7 @@ import { routing, routeName } from '../src/admin/routing.js';
 import { questionTimeout } from '../src/admin/clients.js';
 import { equipmentData, extensionSetup } from '../src/admin/equipment.js';
 import { storagePanel } from '../src/admin/manager.js';
-import { deviceStatus, reachable } from '../src/admin/pbx.js';
+import { deviceStatus, reachable, lineReadiness } from '../src/admin/pbx.js';
 import { androidOverview, updateAndroidGateway } from '../src/admin/android-gateway.js';
 import { postCallInbox, callTable, tasks, voicemailList } from '../src/admin/directory.js';
 
@@ -140,16 +140,22 @@ assert.equal(gatewayPairing.innerHTML,'');
 assert.equal(gatewayPanel.querySelector('[name=incoming]').checked,true);
 assert.equal(gatewayPanel.querySelector('[name=outgoing]').checked,false);
 assert.match(gatewayPanel.querySelector('[data-android-health]').innerHTML,/Fixture &lt;Phone&gt;[\s\S]+Call access/);
+assert.match(String(lineReadiness({kind:'landline',incoming:'degraded',outgoing:'unavailable',
+  activity:'idle',sip:'online',reasons:['physical_line_unverified']})),
+  /Incoming · Degraded · Outgoing · Unavailable.*SIP online.*Physical line and audio unverified/s);
 const line = {id:'android',name:'Desk',incoming:true,outgoing:true};
 const paired = {online:true,paired:true,incoming:true,outgoing:false};
 const missing = {...paired,health:{cellular:false,mobile:{state:'absent'}}};
-const noSim = String(androidOverview(line,missing,false));
+const noSim = String(androidOverview(line,missing,'offline'));
 assert.match(noSim,/Android app online.*No SIM detected.*Incoming only/s);
 assert.doesNotMatch(noSim,/Unreachable|Ready for calls/i);
 const connected = {...paired,health:{cellular:true,privileged:true,registered:true,
   mobile:{state:'ready',carrier:'Test & Co',network:'4G LTE',level:3,dbm:-94,roaming:true}}};
-assert.match(String(androidOverview(line,connected,true)),/Signal strength 3 of 4.*Test &amp; Co · 4G LTE · -94 dBm · Roaming.*Ready for calls/s);
-assert.doesNotMatch(String(androidOverview(line,{...connected,online:false},true)),/4G LTE|dBm|Ready for calls/);
+assert.match(String(androidOverview(line,connected,'online')),/Signal strength 3 of 4.*Test &amp; Co · 4G LTE · -94 dBm · Roaming.*SIP reachable/s);
+assert.doesNotMatch(String(androidOverview(line,{...connected,online:false},'online')),/4G LTE|dBm|Ready for calls/);
+const unknownSip = String(androidOverview({...line,channels:1},connected,'unknown'));
+assert.match(unknownSip,/SIP status unknown/);
+assert.doesNotMatch(unknownSip,/SIP unreachable|SIP reachable|In use/);
 updateAndroidGateway(gatewayPanel,connected);
 assert.match(gatewayPanel.querySelector('[data-android-health]').innerHTML,/Test &amp; Co.*4G LTE.*-94 dBm.*Roaming.*Yes/s);
 const storage = String(storagePanel({connected:true,pbx:{state:'running'},storage:{measured:false,
@@ -184,6 +190,10 @@ assert.equal(durationOptions(135,true).find(([v])=>v==='135')[1],'2 minutes 15 s
 assert.equal(scheduleText(settings.plan.schedules[0]),'Mon–Fri · All day');
 assert.match(String(calendarPage(settings)),/Desk &amp; lobby[\s\S]+Used by Android/);
 assert.match(String(routing(settings,'inbound')),/Ring Owner phone \(1005\)/);
+assert.match(String(routing(settings,'outbound')),/Preview call setup/);
+const internalOnly = {...settings,system:{...settings.system,gateways:[]}};
+assert.match(String(routing(internalOnly,'outbound')),/id="previewCall".*Extension or international number/s);
+assert.doesNotMatch(String(routing(internalOnly,'inbound')),/id="previewCall"/);
 assert.match(String(routing(settings,'outbound')),/Rates &amp; restrictions/);
 assert.doesNotMatch(String(routing(settings,'inbound')),/Higher priority wins/);
 for (const [mode,label] of [['fixed','Always use one gateway'],['any','Any free gateway'],['auto','Lowest available price']]) {
@@ -229,3 +239,63 @@ assert.match(reviewMarkup,/data-do="reviewed" data-id="sample"/);
 assert.match(reviewMarkup,/data-do="dismissed" data-id="sample"/);
 assert.match(reviewMarkup,/Neither approves a task/);
 assert.match(String(postCallInbox({rows:[]})),/No calls waiting/);
+// Run the dashboard entry point with only the DOM methods used by navigation.
+// Fail a background refresh on Tasks, then hold the next request open so the
+// immediate render on returning to Overview must use the invalidated cache.
+const elements = new Map();
+function element(selector) {
+  if (!elements.has(selector)) elements.set(selector,{
+    addEventListener(){}, append(){}, cloneNode(){}, reset(){}, close(){}, replaceChildren(){},
+    classList:{toggle(){},contains(){return false;}}, setAttribute(){}, contains(){return false;},
+    querySelector(){return null;},
+  });
+  return elements.get(selector);
+}
+const clicks = [];
+let tick, phase = 'online';
+const snapshot = {
+  devices:[],counts:{recent:0},hourly:[],routes:[],recent:[],active:0,callbacks:0,connected:true,
+  gateways:[{...line,kind:'android',channels:1,state:'online'},{id:'ata',name:'ATA',kind:'landline',incoming:true,channels:1,state:'online'}],
+  androidGateways:{android:connected},
+  lineHealth:{lines:[{...line,kind:'android',sip:'unknown',activity:'unknown',telemetry:'fresh',
+    incoming:'unknown',outgoing:'unavailable',reasons:['sip_unknown']}]},
+};
+Object.assign(globalThis,{
+  window:{addEventListener(){},scrollTo(){}}, location:{protocol:'https:'}, WebSocket:class {},
+  MutationObserver:class { observe(){} },
+  document:{body:{},querySelector:element,querySelectorAll:()=>[],
+    addEventListener(type,fn){ if (type==='click') clicks.push(fn); }},
+  setInterval(fn){ tick = fn; },
+  async fetch(url,{body}) {
+    assert.equal(url,'/api');
+    const {action} = JSON.parse(body);
+    if (action==='tasks') return Response.json([]);
+    assert.equal(action,'status');
+    if (phase==='failed') throw new Error('Synthetic interruption');
+    if (phase==='pending') return new Promise(()=>{});
+    return Response.json(snapshot);
+  },
+});
+const settle = () => new Promise(resolve=>setImmediate(resolve));
+async function tab(id) {
+  const target = {dataset:{do:'page',id},closest:selector=>selector==='[data-do]' ? target : null};
+  for (const click of clicks) click({target});
+  await settle();
+}
+await import('../src/admin/app.js');
+await settle();
+const overview = () => String(element('#content').innerHTML);
+assert.match(overview(),/Android app online.*SIP status unknown.*In use/s);
+assert.doesNotMatch(overview(),/SIP unreachable/);
+snapshot.lineHealth.lines[0] = {...snapshot.lineHealth.lines[0],incoming:'ready',sip:'online',activity:'in_use',reasons:[]};
+await tick();
+assert.match(overview(),/Incoming · Ready/);
+await tab('tasks');
+assert.equal(element('#page h1').textContent,'Expected calls');
+phase = 'failed';
+await tick();
+phase = 'pending';
+await tab('overview');
+assert.match(overview(),/Android app status unknown/);
+assert.doesNotMatch(overview(),/Incoming · Ready|Android app online|SIP reachable|In use|4G LTE/);
+console.log('PASS interrupted dashboard status across tab switches');

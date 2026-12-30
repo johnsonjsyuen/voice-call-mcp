@@ -58,7 +58,7 @@ ari.on('mediaReady', (server:ReturnType<typeof startMediaServer>) => {
   media?.close();
   media = server;
 });
-const mcp = startMcp(calls, ari);
+const mcp = startMcp(calls, ari, android);
 const maintenance = startMaintenanceSocket(calls, ari);
 if (phoneReady) ari.start(process.env.PHONE_SYSTEM_REVISION,isManagedPbx() ? process.env.PBX_RENDER_REVISION : '');
 startPbxRecovery(calls,ari);

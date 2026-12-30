@@ -20,6 +20,7 @@ The tool descriptions the server sends are the authoritative reference; this pag
 
 | Tool | Arguments | What it does |
 |---|---|---|
+| `preview_call` | Same as `make_call` without `confirm` | Offline plan for clients with `calls:place`. No approval, call, task or line reservation. |
 | `make_call` | `destination`, `objective`, `confirm`, optional `instructions`, `conversation_context`, `context_pack`, `contact`, `callee_is_owner`, `maximum_duration`, `language`, `greeting_id`, `handoff`, `handoff_on_human`, `menu_choices`, `callback`, `outbound_voicemail` | Places a call. `confirm` must be `true`, and only after the user approved this call. `destination` is an allowed extension or, with real-world dialling on, a `+E.164` number. Returns `call_id` and the [gateway](configuration.md#mcp-gateway-policy) for real-world calls |
 | `list_callbacks` | none | Numbers, task IDs, claim and status. Times are Unix milliseconds. Excludes private task details |
 | `close_callback` | `task_id`, `status` | With owner approval, mark a task `completed` or `cancelled`. Stops any active AI session using its details |
@@ -43,6 +44,22 @@ a lost dial response before requesting another call.
 `gateway` and a separate [carrier estimate](configuration.md#carrier-rates) in `carrier` with `currency`,
 `prefix`, `per_minute`, `connected_seconds` and `estimated_cost`. Missing prices return a null prefix,
 rate and total. Free rates return zero. Older calls without a saved rate snapshot omit `carrier`.
+
+### Preview and receipt
+
+Use `preview_call` with the intended call inputs. An authorised `profile_id` overrides the line profile,
+which overrides the shared assistant. Each candidate shows the line, provider, mode, model, voice,
+scripted disclosure setting and initial voice context categories. Custom identifiers outside the built-in
+catalogue are masked as `custom`. Only the owner dashboard shows the phone-book category.
+MCP omits it from every preview candidate and receipt stage. Dynamic routes show `line: "unknown"` until live availability is checked.
+Preview skips credentials, live capacity and callback conflicts. Dialling rechecks the settings and needs
+separate approval. The dashboard’s outgoing routing page previews a destination without extra call context.
+
+For ended outbound calls, `get_call_status` (`calls:read`) and dashboard history show the setup receipt.
+`setup_receipt.selected` captures dial-time choices. `sessionSubmitted` appears only when the bridge sent
+the initial conversational session configuration. `sessionUpdateObserved` records a session update event.
+Neither proves disclosure playback or provider-side model resolution. The receipt follows call history
+retention. Existing call content and transcript permissions still apply separately.
 
 ### Fields of `make_call`
 
@@ -169,6 +186,35 @@ A typical loop: `make_call`, then repeat `wait_for_call_event(call_id, since_seq
 | `get_base_prompt` | | Returns the effective prompt and source (`file`, `sqlite` or `builtin`) |
 | `set_base_prompt` | `text` or `reset` | Stores the prompt in SQLite. Supersedes `base.md` from the next call |
 | `get_system_status` | | ARI health, voice mode, allowlist, real-world dialling, active calls |
+| `get_line_health` | | Read installed gateway readiness by direction (`system:read`) |
+
+### Line readiness
+
+Call `get_line_health` with `{}` or open **Overview → Gateways**. The response includes
+`pbx_connected` and one entry in `lines` per installed gateway, keyed by its configuration
+`id`. Check `incoming` and `outgoing` separately. Overall `status` reflects the best
+available direction. This snapshot neither authorises nor places a call. Destination
+rules, schedules and normal confirmation still apply.
+
+- `ready` requires online SIP, spare capacity and a fresh, idle Android report with registration,
+  cellular service and audio access. Audio access describes permission only.
+- `degraded` means SIP is online but evidence is incomplete. Android samples expire
+  after 90 seconds. Missing or stale reports yield null device checks. On a landline,
+  activity covers SIP channels only. An online ATA cannot confirm dial tone or physical service.
+- `unavailable` indicates a blocked direction, disconnected PBX, offline endpoint,
+  maintenance lock, full line, busy Android phone or failed Android check.
+- `unknown` means SIP status could not be established and no known blocker took precedence.
+
+The `capacity` field is the simultaneous call limit. Activity `in_use` means some
+capacity remains. The bridge checks both SIP channels and its own reservations
+(including queued calls and pending rings) against the limit independently, since
+the same call may appear in both. A fresh non-idle Android phone is always busy.
+During an update, `maintenance_locked` blocks both directions even if `pbx_connected`
+is true.
+
+Use the `reasons` array for machine-readable details such as `telemetry_stale`,
+`outgoing_disabled`, `line_busy` and `physical_line_unverified`. No audio probe runs,
+so `audio_verified` is always false.
 
 ## Voice agent tools
 

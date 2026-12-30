@@ -1,14 +1,13 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
-import { statSync } from 'node:fs';
+import { statSync, writeFileSync, unlinkSync } from 'node:fs';
 import { request } from 'node:https';
 import { createServer, type AddressInfo, type Server } from 'node:net';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { connect, type TLSSocket } from 'node:tls';
 import type { Ari } from '../src/ari.ts';
-import type { CallManager } from '../src/calls.ts';
 import { testDataDir } from './test-data.ts';
 
 const dir = testDataDir();
@@ -36,6 +35,7 @@ stageSystem(dir,revision,revision,{
 const { config } = await import('../src/config.ts');
 const { closeStore } = await import('../src/store.ts');
 const { startAndroidGateway } = await import('../src/android-gateway.ts');
+const { startMcp } = await import('../src/mcp.ts');
 const { startDashboard } = await import('../src/admin/server.ts');
 
 async function freePort() {
@@ -59,9 +59,24 @@ let now = Date.now();
 let gateway = startAndroidGateway(process.env, () => now)!;
 await once(gateway.server,'listening');
 const ari = Object.assign(new EventEmitter(),{ connected:false }) as unknown as Ari;
-const calls = Object.assign(new EventEmitter(),{ activeCount:() => 0 }) as unknown as CallManager;
+const { CallManager } = await import('../src/calls.ts');
+const calls = new CallManager(ari);
 let dashboard = startDashboard(calls,ari,process.env,Date.now,gateway)!;
 await once(dashboard,'listening');
+
+Object.assign(config,{mcpHost:'127.0.0.1',mcpPort:0});
+const mcp = startMcp(calls,ari,gateway);
+await once(mcp,'listening');
+async function readLines(token:string) {
+  const response = await fetch('http://127.0.0.1:'+(mcp.address() as AddressInfo).port+'/mcp',{
+    method:'POST',headers:{authorization:'Bearer '+token,accept:'application/json, text/event-stream',
+      'content-type':'application/json',connection:'close'},
+    body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'get_line_health',arguments:{}}}),
+  });
+  assert.equal(response.status,200);
+  const {result} = await response.json();
+  return result.isError ? undefined : JSON.parse(result.content[0].text);
+}
 
 let cookie = '';
 function post(action: string, payload = {}, headers = {}) {
@@ -130,6 +145,31 @@ async function issue() {
 try {
   assert.equal((await post('startAndroidPairing',{id:'android'})).status,401);
   await signIn();
+  const reader = await (await post('createMcpClient',{name:'Line reader',scopes:['system:read']})).json();
+  const restricted = await (await post('createMcpClient',{name:'Calls only',scopes:['calls:read']})).json();
+  assert.equal(await readLines(restricted.token),undefined);
+  const snapshot = () => readLines(reader.token);
+  const disconnected = await snapshot();
+  assert.equal(disconnected.pbx_connected,false);
+  assert.equal(disconnected.lines.length,2);
+  assert.ok(disconnected.lines[0].reasons.includes('pbx_disconnected'));
+  let endpoint:unknown = {resource:'android-gw',state:'online',channel_ids:[]};
+  const requests:string[] = [];
+  Object.assign(ari,{connected:true,req:async (method:string,path:string)=>{
+    requests.push(method+' '+path);
+    return [endpoint,{resource:'ht813-gw',state:'online',channel_ids:[]}];
+  }});
+  const initial = await snapshot();
+  assert.equal(initial.lines[0].telemetry,'missing');
+  assert.equal(initial.lines[0].status,'degraded');
+  assert.equal(initial.lines[1].status,'degraded');
+  assert.ok(initial.lines[1].reasons.includes('physical_line_unverified'));
+  Object.assign(process.env,{PBX_CONFIG_DIR:dir,VOICE_MANAGER_TOKEN:'a'.repeat(64),PBX_INSTALLATION_MODE:'managed'});
+  assert.equal((await snapshot()).pbx_connected,false);
+  delete process.env.PBX_CONFIG_DIR;
+  delete process.env.VOICE_MANAGER_TOKEN;
+  delete process.env.PBX_INSTALLATION_MODE;
+
   assert.equal((await post('startAndroidPairing',{id:'android'},{origin:'http://not-local.invalid'})).status,403);
   assert.equal((await post('startAndroidPairing',{id:'landline'})).status,400);
   assert.equal((await post('startAndroidPairing',{id:'draft-gateway'})).status,400);
@@ -163,6 +203,85 @@ try {
   const statusText = await statusResponse.text();
   for (const secret of [activePassword,draftPassword,token,pin,code]) assert.ok(!statusText.includes(secret));
   const state = JSON.parse(statusText).androidGateways.android;
+  const ready = await snapshot();
+  assert.deepEqual(ready,JSON.parse(statusText).lineHealth);
+  assert.equal(ready.lines[0].incoming,'ready');
+  assert.equal(ready.lines[0].outgoing,'unavailable');
+  assert.equal(ready.lines[0].audio_verified,false);
+  assert.equal(ready.lines[0].audio_access,true);
+  assert.deepEqual(ready.lines[0].reasons,['outgoing_disabled']);
+  const lock = join(dir,'.update-maintenance');
+  writeFileSync(lock,'');
+  try {
+    const paused = await snapshot();
+    assert.equal(paused.pbx_connected,true);
+    assert.equal(paused.lines[0].sip,'online');
+    assert.ok(paused.lines.every((line:{status:string;reasons:string[]})=>
+      line.status==='unavailable' && line.reasons.includes('maintenance_locked')));
+    assert.deepEqual((await (await post('status')).json()).lineHealth,paused);
+  } finally { unlinkSync(lock); }
+
+  const android = config.system!.gateways[0];
+  const savedPolicy = config.gateways;
+  const savedDialling = config.realWorldDialling;
+  android.outgoing = true;
+  config.gateways = {...savedPolicy,mode:'auto'};
+  config.realWorldDialling = false;
+  assert.deepEqual((await snapshot()).lines[0].reasons,['outgoing_policy_blocked']);
+  config.realWorldDialling = true;
+  assert.equal((await snapshot()).lines[0].outgoing,'ready');
+  config.gateways = {...savedPolicy,mode:'fixed',fixed:'landline'};
+  assert.deepEqual((await snapshot()).lines[0].reasons,['outgoing_policy_blocked']);
+  config.gateways = savedPolicy;
+  config.realWorldDialling = savedDialling;
+  android.outgoing = false;
+
+  // Seed only the state read by CallManager's real admission counter. No originate.
+  calls.calls.set('reservation',{rec:{gateway:'android',direction:'outbound',status:'queued'}} as never);
+  const reserved = (await snapshot()).lines[0];
+  assert.equal(reserved.status,'unavailable');
+  assert.ok(reserved.reasons.includes('capacity_exhausted'));
+  calls.calls.delete('reservation');
+  const rings = calls['pendingRings'];
+  rings.set('ring',{record:{gateway:'android'}} as never);
+  assert.equal((await snapshot()).lines[0].status,'unavailable');
+  rings.delete('ring');
+  assert.equal((await snapshot()).lines[0].status,'ready');
+
+  const idle = endpoint;
+  endpoint = {resource:'android-gw',state:'online',channel_ids:['private-channel']};
+  assert.equal((await snapshot()).lines[0].activity,'busy');
+  android.limits.simultaneous = 2;
+  const partial = (await snapshot()).lines[0];
+  assert.equal(partial.activity,'in_use');
+  assert.equal(partial.status,'ready');
+  assert.equal(partial.capacity,2);
+  endpoint = {resource:'android-gw',state:'online',channel_ids:['one','two']};
+  assert.equal((await snapshot()).lines[0].status,'unavailable');
+  endpoint = idle;
+  await phone('/v1/sync',{...health,callState:'ringing'},token);
+  const ringing = (await snapshot()).lines[0];
+  assert.equal(ringing.status,'unavailable');
+  assert.deepEqual(ringing.reasons,['line_busy','outgoing_disabled']);
+  await phone('/v1/sync',health,token);
+  android.limits.simultaneous = 1;
+  endpoint = {resource:'android-gw',state:'online'};
+  assert.equal((await snapshot()).lines[0].status,'degraded');
+  endpoint = {resource:'android-gw',state:'unknown',channel_ids:[]};
+  assert.equal((await snapshot()).lines[0].status,'unknown');
+  endpoint = {resource:'android-gw',state:'offline',channel_ids:[]};
+  assert.equal((await snapshot()).lines[0].status,'unavailable');
+  endpoint = {resource:'android-gw',state:'online',channel_ids:['private-channel']};
+  assert.equal((await (await post('status')).json()).gateways[0].channels,1);
+  endpoint = null;
+  const unavailableSample = await (await post('status')).json();
+  assert.equal(unavailableSample.lineHealth.lines[0].status,'unknown');
+  assert.equal(unavailableSample.gateways[0].channels,undefined);
+  endpoint = idle;
+  await phone('/v1/sync',{...health,privileged:false},token);
+  const busy = (await snapshot()).lines[0];
+  assert.equal(busy.status,'unavailable');
+  assert.deepEqual(busy.reasons,['audio_access_denied','outgoing_disabled']);
   assert.equal(state.online,true);
   assert.deepEqual(state.health,health);
   const mobile = {state:'ready',carrier:'Test Carrier',network:'4G LTE',level:3,dbm:-94,roaming:false};
@@ -172,6 +291,7 @@ try {
   const absent = {...health,cellular:false,registered:false,mobile:{state:'absent'}};
   assert.equal((await phone('/v1/sync',absent,token)).status,200);
   assert.deepEqual((await (await post('status')).json()).androidGateways.android.health,absent);
+  assert.ok((await snapshot()).lines[0].reasons.includes('cellular_unavailable'));
   const localSetup = {requestId:'aa945f0e-adf1-4558-bbc8-461cc972c473',seconds:120,portFound:true};
   const codeInput = {id:'android',requestId:localSetup.requestId,code:'002713',port:32456};
   assert.equal((await post('submitAndroidCode',codeInput)).status,400);
@@ -179,6 +299,10 @@ try {
   assert.equal((await post('submitAndroidCode',{...codeInput,code:'invalid'})).status,400);
   const submitted = await post('submitAndroidCode',codeInput);
   assert.equal(submitted.status,200);
+  const publicText = JSON.stringify(await snapshot());
+  for (const value of [token,code,pin,activePassword,health.model,localSetup.requestId,codeInput.code,'android-gw','localSetup','paired']) {
+    assert.ok(!publicText.includes(value));
+  }
   assert.ok(!(await submitted.text()).includes(codeInput.code));
   assert.ok(!(await (await post('status')).text()).includes(codeInput.code));
   assert.equal((await post('submitAndroidCode',codeInput)).status,400);
@@ -198,6 +322,7 @@ try {
   const change = await post('saveAndroidInterception',{id:'android',changes:{incoming:false}});
   assert.equal(change.status,200);
   const changed = await change.json();
+  assert.equal((await snapshot()).lines[0].incoming,'unavailable');
   assert.equal(changed.incoming,false);
   assert.equal(changed.outgoing,true);
   const installedSystem = config.system!;
@@ -217,6 +342,11 @@ try {
 
   now += 90_000;
   const offline = await (await post('androidGateway',{id:'android'})).json();
+  const stale = (await snapshot()).lines[0];
+  assert.equal(stale.telemetry,'stale');
+  assert.equal(stale.cellular,null);
+  assert.equal(stale.audio_access,null);
+  assert.deepEqual([...new Set(requests)],['GET /endpoints/PJSIP']);
   assert.equal(offline.online,false);
   assert.equal(offline.paired,true);
   await close(dashboard);
@@ -251,6 +381,7 @@ try {
 } finally {
   await close(gateway.server);
   await close(dashboard);
+  await close(mcp);
   closeStore();
 }
 console.log('Android gateway pairing, pinned identity, active settings, interception and revocation checks passed');
