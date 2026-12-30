@@ -128,13 +128,17 @@ export function startVoicemail(rt: Runtime, ari: Ari, records: CallStore, hangup
   records.addTranscript(rt, 'assistant', greeting);
 }
 
-export async function finishVoicemail(rt: Runtime): Promise<void> {
-  if (rt.voicemailListening && rt.grok?.open) {
+export async function drainTranscription(rt: Runtime): Promise<void> {
+  if (rt.grok?.open) {
     // A caller may hang up mid-utterance. Give server VAD a final second of
     // PCMU silence and a bounded window to return the last transcript.
     rt.grok.appendAudio(Buffer.alloc(8000, 0xff));
     await sleep(1500);
   }
+}
+
+export async function finishVoicemail(rt: Runtime): Promise<void> {
+  if (rt.voicemailListening) await drainTranscription(rt);
   rt.voicemailListening = false;
   const received = rt.rec.transcript.some(e => e.role === 'caller');
   rt.rec.outcome = received ? 'voicemail' : 'voicemail_empty';

@@ -10,7 +10,7 @@ Optional webhooks notify your agent about events such as incoming calls and voic
 
 What it does:
 
-- **Outbound calls** from an MCP tool (`make_call`), with an objective, minimal context and a duration limit.
+- **Outbound calls** via `make_call` support [conversation, announcement playback and silent transcription](docs/mcp.md#outbound-call-modes).
 - **Inbound calls** from an extension, landline or mobile gateway can ring a phone, go to voicemail or reach the assistant.
 - **[Call routing](docs/dashboard.md#configuration)** by line, schedule and caller. Preview how a rule handles a call before applying it.
 - **Caller screening** lets trusted numbers and [expected callers](docs/dashboard.md#everyday-use) through.

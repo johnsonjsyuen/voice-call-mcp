@@ -123,6 +123,11 @@ try {
 
   const place = await (await post('createMcpClient', {name:'Call client', scopes:['calls:place']})).json();
   const args = {destination:'1001',objective:''};
+  const transfer = await result(await rpc(place.token,'tools/call',{
+    name:'make_call',arguments:{...args,call_mode:'playback',recording_id:'synthetic',after_playback:'cold',confirm:true},
+  }));
+  assert.equal(transfer.isError,true);
+  assert.match(transfer.content[0].text,/calls:control/);
   const plan = await result(await rpc(place.token,'tools/call',{name:'preview_call',arguments:args}));
   const dashboardPlan = await (await post('previewCall',{destination:args.destination})).json();
   assert.equal(dashboardPlan.stage,'plan');

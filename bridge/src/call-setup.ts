@@ -20,6 +20,7 @@ export function safeReceipt(value:unknown) {
 }
 
 type Inputs = {
+  callMode?: import('./call-types.ts').CallMode;
   objective:string; instructions?:string; conversationContext?:string; contextPack?:string;
   contact?:string; calleeIsOwner?:boolean; liveUpdates?:unknown[];
 };
@@ -43,6 +44,7 @@ export function describeSetup(line:string|undefined, voice:Voice, input:Inputs,
     provider:voice.voiceProvider, mode:voice.mode,
     model:voice.model===catalog.model ? catalog.model : 'custom',
     voice:catalog.voices.includes(voice.voice) ? voice.voice : 'custom',
-    scriptedDisclosure:voice.disclosureGreeting, context,
+    scriptedDisclosure:voice.disclosureGreeting,
+    context:input.callMode === 'listen' || input.callMode === 'playback' ? [] : context,
   });
 }

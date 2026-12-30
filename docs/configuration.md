@@ -109,7 +109,9 @@ owner's phone rings. A warm transfer keeps the brief private.
 For disclosure, saved greetings, operator `say` and voicemail, use the optional
 Kokoro companion below. It receives only the text of each line, on loopback.
 The bridge converts its output to 8 kHz PCMU and sends it through Asterisk.
-There is no cloud speech fallback. xAI keeps its native scripted playback.
+There is no cloud speech fallback. In conversation mode xAI keeps its native scripted playback.
+[Playback and listen](mcp.md#outbound-call-modes) use this companion for all text, including
+enabled disclosures, regardless of provider. A prerecorded clip needs no renderer of its own.
 
 1. On a trusted host, create a separate Python environment with `kokoro-onnx`,
    `numpy` and `scipy`. Obtain compatible local model and voice files using the

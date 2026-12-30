@@ -145,7 +145,7 @@ export function writeCall(db: DatabaseSync, r: HistoryWrite, markdown: string | 
   const carrierRate = r.carrierRate && {currency:r.carrierRate.currency,prefix:r.carrierRate.prefix,perMinute:r.carrierRate.perMinute};
   const outboundVoicemail = r.outboundVoicemail && {state:r.outboundVoicemail.state,reason:r.outboundVoicemail.reason};
   const metadata = {
-    setupReceipt:safeReceipt(r.setupReceipt),
+    callMode:r.callMode, afterPlayback:r.afterPlayback, setupReceipt:safeReceipt(r.setupReceipt),
     gatewayReason:r.gatewayReason, carrierRate, voicemail:r.voicemail, outboundVoicemail,
     humanHandoffMode:r.humanHandoffMode, language:r.language, greetingId:r.greetingId, calleeIsOwner:r.calleeIsOwner,
     handoffMode:r.handoffMode, maxDurationSec:r.maxDurationSec, mode:r.mode, endReason:reasonCode(r.endReason) ?? undefined,

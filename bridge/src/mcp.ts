@@ -68,6 +68,10 @@ function buildServer(calls: CallManager, ari: Ari, disconnected: AbortSignal, al
   const humanHandoffs = config.handoffAllowedModes.filter(mode => mode !== 'monitored');
 
   const outboundSchema = {
+      call_mode: z.enum(['conversation','playback','listen']).optional().describe('Default conversation. Playback plays one approved clip without a voice session. Listen transcribes without replies and permits explicit local say and cold transfer.'),
+      recording_id: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/).optional().describe('Approved local recording ID for playback or listen. Omit the .ulaw extension.'),
+      announcement: z.string().trim().min(1).max(1000).optional().describe('Literal approved text rendered by local Kokoro instead of recording_id. Playback requires one of these two sources.'),
+      after_playback: z.enum(['hangup','cold']).optional().describe('Playback only. Hang up by default or transfer directly to the owner with approval.'),
       destination: z.string().describe('Local extension ("1001") or, real-world numbers in full E.164 with a leading +, e.g. "+14155550123"'),
       objective: z.string().describe('What the call should achieve'),
       language: z.string().optional().describe('Preferred spoken language for this call, e.g. fr or pt-BR. Subject to the configured language policy.'),
@@ -96,7 +100,9 @@ function buildServer(calls: CallManager, ari: Ari, disconnected: AbortSignal, al
   };
   const outboundRequest = (a:any) => {
     const voicemail = a.outbound_voicemail;
-    return { destination: a.destination, objective: a.objective, language: a.language, greetingId: a.greeting_id, instructions: a.instructions, conversationContext: a.conversation_context, contextPack: a.context_pack, contact: a.contact, calleeIsOwner: a.callee_is_owner, handoff: a.handoff, maxDurationSec: a.maximum_duration, callback: a.callback, confirm: a.confirm,
+    if (a.after_playback === 'cold' && !allowed('calls:control')) throw new Error('Cold transfer requires calls:control.');
+    return { callMode:a.call_mode, recordingId:a.recording_id, announcement:a.announcement, afterPlayback:a.after_playback,
+      destination: a.destination, objective: a.objective, language: a.language, greetingId: a.greeting_id, instructions: a.instructions, conversationContext: a.conversation_context, contextPack: a.context_pack, contact: a.contact, calleeIsOwner: a.callee_is_owner, handoff: a.handoff, maxDurationSec: a.maximum_duration, callback: a.callback, confirm: a.confirm,
       outboundVoicemail: voicemail && { name: voicemail.name, reason: voicemail.reason, callbackNumber: voicemail.callback_number },
       handoffOnHuman: a.handoff_on_human, menuChoices: a.menu_choices,
       profileId: a.profile_id, agentId,
@@ -113,15 +119,15 @@ function buildServer(calls: CallManager, ari: Ari, disconnected: AbortSignal, al
   }));
 
   if (allowed('calls:place')) s.registerTool('make_call', {
-    title: 'Place a phone call with the configured voice agent',
-    description: `Dial a destination and let the configured voice agent hold the conversation. ONLY local test extensions in the allowlist (${config.allowedExtensions.join(', ')}) can be called; real-world numbers are ${realWorldEnabled() ? `ENABLED subject to gateway country rules: pass the number in full E.164 with a leading + (e.g. +14155550123), still only with confirm=true; malformed and premium-rate numbers are refused` : 'disabled'}. Get explicit user approval for this specific call first, then pass confirm=true. Returns a call_id. Then loop wait_for_question(call_id, since_seq) to receive the agent's questions within ~100 ms and answer_question immediately.`,
+    title: 'Place an outbound call',
+    description: `Dial in conversation, playback or listen mode. ONLY local test extensions in the allowlist (${config.allowedExtensions.join(', ')}) can be called; real-world numbers are ${realWorldEnabled() ? `ENABLED subject to gateway country rules: pass the number in full E.164 with a leading + (e.g. +14155550123), still only with confirm=true; malformed and premium-rate numbers are refused` : 'disabled'}. Get explicit user approval for this specific call first, then pass confirm=true. Returns a call_id. In conversation mode loop wait_for_question(call_id, since_seq) to receive the agent's questions within ~100 ms and answer_question immediately.`,
     inputSchema: {
       ...outboundSchema,
       confirm: z.boolean().describe('Must be true, and only after the user approved this call'),
     },
   }, wrap(async (a: any) => {
     const r = await calls.makeCall(outboundRequest(a));
-    return { call_id: r.id, callback_task_id: r.callbackTaskId, status: r.status, gateway: r.gateway, gateway_reason: r.gatewayReason, carrier_rate: r.carrierRate && { currency: r.carrierRate.currency, prefix: r.carrierRate.prefix, per_minute: r.carrierRate.perMinute }, mode: r.mode, language: r.language, handoff_mode: r.handoffMode, handoff_on_human: r.humanHandoffMode, note: r.mode === 'mock' ? 'GROK_MODE=mock: using local mock audio.' : undefined };
+    return { call_id: r.id, call_mode:r.callMode, after_playback:r.afterPlayback, callback_task_id: r.callbackTaskId, status: r.status, gateway: r.gateway, gateway_reason: r.gatewayReason, carrier_rate: r.carrierRate && { currency: r.carrierRate.currency, prefix: r.carrierRate.prefix, per_minute: r.carrierRate.perMinute }, mode: r.mode, language: r.language, handoff_mode: r.handoffMode, handoff_on_human: r.humanHandoffMode, note: r.callMode !== 'playback' && r.mode === 'mock' ? 'GROK_MODE=mock: using local mock audio.' : undefined };
   }));
 
   if (allowed('callbacks:read')) s.registerTool('list_callbacks', {
@@ -146,7 +152,7 @@ function buildServer(calls: CallManager, ari: Ari, disconnected: AbortSignal, al
   }, wrap((a: any) => {
     const r = calls.get(a.call_id);
     if (!r) throw new Error(`Unknown call ${a.call_id}`);
-    return { setup_receipt:r.endedAt ? mcpReceipt(r.setupReceipt) : undefined, call_id: r.id, status: r.status, gateway: r.gateway, gateway_reason: r.gatewayReason, direction: r.direction, remote_party: r.remoteParty, created_at: r.createdAt, ringing_at: r.ringingAt, answered_at: r.answeredAt, ended_at: r.endedAt, end_reason: r.endReason, screened_count: r.screenedCount, handoff_mode: r.handoffMode, handoff_on_human: r.humanHandoffMode, handoff: readTranscript ? r.handoff : r.handoff && { mode: r.handoff.mode, state: r.handoff.state },
+    return { setup_receipt:r.endedAt ? mcpReceipt(r.setupReceipt) : undefined, call_id: r.id, call_mode:r.callMode, after_playback:r.afterPlayback, status: r.status, gateway: r.gateway, gateway_reason: r.gatewayReason, direction: r.direction, remote_party: r.remoteParty, created_at: r.createdAt, ringing_at: r.ringingAt, answered_at: r.answeredAt, ended_at: r.endedAt, end_reason: r.endReason, screened_count: r.screenedCount, handoff_mode: r.handoffMode, handoff_on_human: r.humanHandoffMode, handoff: readTranscript ? r.handoff : r.handoff && { mode: r.handoff.mode, state: r.handoff.state },
       outbound_voicemail: readTranscript ? r.outboundVoicemail : undefined,
       pending_questions: readOperator ? calls.pendingQuestions(r.id).map((q) => ({ question_id: q.id, question: q.question, urgency: q.urgency })) : [] };
   }));
@@ -164,7 +170,7 @@ function buildServer(calls: CallManager, ari: Ari, disconnected: AbortSignal, al
 
   if (allowed('calls:control')) s.registerTool('update_call_context', {
     title: 'Steer an active call',
-    description: 'Give the voice agent new instructions or facts mid-call. Send only what it needs for this call (minimal), nothing more. mode "session" rewrites its system prompt (session.update), "inject" adds a tagged [OPERATOR MESSAGE] to the conversation, "both" (default) does both. respond_now (default true) makes the agent speak it right away, after finishing its current sentence.',
+    description: 'Conversation only. Give the voice agent new instructions or facts mid-call. Send only what it needs for this call (minimal), nothing more. mode "session" rewrites its system prompt (session.update), "inject" adds a tagged [OPERATOR MESSAGE] to the conversation, "both" (default) does both. respond_now (default true) makes the agent speak it right away, after finishing its current sentence.',
     inputSchema: {
       call_id: z.string(),
       instructions: z.string().optional(),
@@ -189,7 +195,7 @@ function buildServer(calls: CallManager, ari: Ari, disconnected: AbortSignal, al
   if (transfersEnabled()) {
     if (allowed('calls:control')) s.registerTool('handoff_call', {
       title: `Put an active call through to ${config.ownerName}`,
-      description: `Put an answered call through to ${config.ownerName}'s phone now, only when they ask for it. The agent asks the other party to hold. ${allowedHandoffs} Omit mode to use the call's mode if allowed. Follow progress on wait_for_call_event. If unanswered, the agent takes a message and sends a handoff_unanswered webhook.`,
+      description: `Put an answered call through to ${config.ownerName}'s phone now, only when they ask for it. Listen permits only cold transfer without speech. In conversation the agent asks the other party to hold. ${allowedHandoffs} Omit mode to use the call's mode if allowed. Follow progress on wait_for_call_event. In conversation, if unanswered, the agent takes a message and sends a handoff_unanswered webhook.`,
       inputSchema: {
         call_id: z.string(),
         mode: z.enum(config.handoffAllowedModes).optional(),
@@ -212,7 +218,7 @@ function buildServer(calls: CallManager, ari: Ari, disconnected: AbortSignal, al
 
   if (allowed('calls:control')) s.registerTool('say', {
     title: 'Make the voice agent say exact words',
-    description: `Requires xAI or local Kokoro for OpenAI. Make the voice agent speak exactly the given text on an answered call, word for word (text-to-speech of the literal string, no model rewrite). Use when wording matters (a number, a name, a confirmation, a correction); for steering her behaviour use update_call_context instead. By default she finishes what she is saying first; interrupt=true cuts her off at once. The line is recorded in the transcript as an operator entry. Not available while a handoff to ${config.ownerName} is in progress.`,
+    description: `Unavailable in playback. Listen always requires local Kokoro and protects the line from interruption. Conversation requires xAI or local Kokoro for OpenAI. Make the voice agent speak exactly the given text on an answered call, word for word (text-to-speech of the literal string, no model rewrite). Use when wording matters (a number, a name, a confirmation, a correction); for steering her behaviour use update_call_context instead. By default she finishes what she is saying first; interrupt=true cuts her off at once. The line is recorded in the transcript as an operator entry. Not available while a handoff to ${config.ownerName} is in progress.`,
     inputSchema: {
       call_id: z.string(),
       text: z.string().describe('Exact words to speak, max 1000 characters'),
@@ -292,7 +298,7 @@ function buildServer(calls: CallManager, ari: Ari, disconnected: AbortSignal, al
     title: 'List recent calls',
     description: 'Recent calls, newest first, inbound and outbound. Includes screened (rejected) gateway calls that were never answered.',
     inputSchema: { limit: z.number().int().optional() },
-  }, wrap((a: any) => ({ calls: calls.list(a.limit ?? 20).map((r) => ({ call_id: r.id, direction: r.direction, remote_party: r.remoteParty, status: r.status, outcome: r.outcome, created_at: r.createdAt, ended_at: r.endedAt, end_reason: r.endReason, screened_count: r.screenedCount })) })));
+  }, wrap((a: any) => ({ calls: calls.list(a.limit ?? 20).map((r) => ({ call_id: r.id, call_mode:r.callMode, direction: r.direction, remote_party: r.remoteParty, status: r.status, outcome: r.outcome, created_at: r.createdAt, ended_at: r.endedAt, end_reason: r.endReason, screened_count: r.screenedCount })) })));
 
   if (allowed('system:write')) s.registerTool('set_inbound_context', {
     title: 'Set context for inbound calls',
