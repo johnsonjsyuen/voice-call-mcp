@@ -7,6 +7,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { z } from 'zod';
 import { config, log, maxTimerSeconds, outboundHandoffDefault, realWorldEnabled, transfersEnabled } from './config.ts';
 import type { CallManager } from './calls.ts';
+import { safeReceipt, type SetupReceipt } from './call-setup.ts';
 import { callbackSchema, listCallbacks } from './callbacks.ts';
 import { MENU_LABEL } from './answer-detector.ts';
 import { readOperatorRules } from './operator.ts';
@@ -16,6 +17,19 @@ import { activeMcpClient, authenticateMcpClient, bootstrapMcpClient, onMcpRevoca
 
 const ok = (data: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(data, null, 2) }] });
 const fail = (e: unknown) => ({ isError: true, content: [{ type: 'text' as const, text: `Error: ${(e as Error).message ?? String(e)}` }] });
+// Call scopes do not grant access to directory membership. Filter every
+// candidate and receipt stage without mutating the owner's history.
+function mcpSetup(setup:SetupReceipt['selected']) {
+  return {...setup, context:setup.context.filter(category=>category!=='phone_book')};
+}
+
+function mcpReceipt(value:unknown) {
+  const receipt = safeReceipt(value);
+  if (!receipt) return;
+  return {selected:mcpSetup(receipt.selected), sessionUpdateObserved:receipt.sessionUpdateObserved,
+    sessionSubmitted:receipt.sessionSubmitted && mcpSetup(receipt.sessionSubmitted)};
+}
+
 function buildServer(calls: CallManager, ari: Ari, disconnected: AbortSignal, allowed: (scope: McpScope) => boolean, active: () => boolean, agentId?: string, android?:AndroidGateway): McpServer {
   const limits = readAgentLimits(config.dataDir,agentId);
   const eventWait = Math.min(config.waitMaxSec, limits.waitSeconds ?? config.waitMaxSec);
@@ -53,10 +67,7 @@ function buildServer(calls: CallManager, ari: Ari, disconnected: AbortSignal, al
   const allowedHandoffs = config.handoffAllowedModes.map(mode => handoffDescriptions[mode]).join(' ');
   const humanHandoffs = config.handoffAllowedModes.filter(mode => mode !== 'monitored');
 
-  if (allowed('calls:place')) s.registerTool('make_call', {
-    title: 'Place a phone call with the configured voice agent',
-    description: `Dial a destination and let the configured voice agent hold the conversation. ONLY local test extensions in the allowlist (${config.allowedExtensions.join(', ')}) can be called; real-world numbers are ${realWorldEnabled() ? `ENABLED subject to gateway country rules: pass the number in full E.164 with a leading + (e.g. +14155550123), still only with confirm=true; malformed and premium-rate numbers are refused` : 'disabled'}. Get explicit user approval for this specific call first, then pass confirm=true. Returns a call_id. Then loop wait_for_question(call_id, since_seq) to receive the agent's questions within ~100 ms and answer_question immediately.`,
-    inputSchema: {
+  const outboundSchema = {
       destination: z.string().describe('Local extension ("1001") or, real-world numbers in full E.164 with a leading +, e.g. "+14155550123"'),
       objective: z.string().describe('What the call should achieve'),
       language: z.string().optional().describe('Preferred spoken language for this call, e.g. fr or pt-BR. Subject to the configured language policy.'),
@@ -82,15 +93,34 @@ function buildServer(calls: CallManager, ari: Ari, disconnected: AbortSignal, al
         .describe('Ring the owner once only after a likely person answers. Use warm for a private brief or cold to connect directly.'),
       menu_choices: z.array(z.string().trim().regex(MENU_LABEL)).min(1).max(3).optional()
         .describe('With handoff_on_human, navigate announced department or language labels in order, e.g. ["English", "reservations"]. Never use for payments, confirmations or account credentials.'),
-      confirm: z.boolean().describe('Must be true, and only after the user approved this call'),
-    },
-  }, wrap(async (a: any) => {
+  };
+  const outboundRequest = (a:any) => {
     const voicemail = a.outbound_voicemail;
-    const r = await calls.makeCall({ destination: a.destination, objective: a.objective, language: a.language, greetingId: a.greeting_id, instructions: a.instructions, conversationContext: a.conversation_context, contextPack: a.context_pack, contact: a.contact, calleeIsOwner: a.callee_is_owner, handoff: a.handoff, maxDurationSec: a.maximum_duration, callback: a.callback, confirm: a.confirm,
+    return { destination: a.destination, objective: a.objective, language: a.language, greetingId: a.greeting_id, instructions: a.instructions, conversationContext: a.conversation_context, contextPack: a.context_pack, contact: a.contact, calleeIsOwner: a.callee_is_owner, handoff: a.handoff, maxDurationSec: a.maximum_duration, callback: a.callback, confirm: a.confirm,
       outboundVoicemail: voicemail && { name: voicemail.name, reason: voicemail.reason, callbackNumber: voicemail.callback_number },
       handoffOnHuman: a.handoff_on_human, menuChoices: a.menu_choices,
       profileId: a.profile_id, agentId,
-    });
+    };
+  };
+  if (allowed('calls:place')) s.registerTool('preview_call', {
+    title:'Preview outbound call setup',
+    description:'Offline plan only. Dynamic routes show eligible candidates. No call, reservation, approval or readiness check. Always get separate approval before make_call.',
+    annotations:{readOnlyHint:true},
+    inputSchema:outboundSchema,
+  }, wrap((a:any)=>{
+    const plan = calls.previewCall(outboundRequest(a));
+    return {...plan,candidates:plan.candidates.map(mcpSetup)};
+  }));
+
+  if (allowed('calls:place')) s.registerTool('make_call', {
+    title: 'Place a phone call with the configured voice agent',
+    description: `Dial a destination and let the configured voice agent hold the conversation. ONLY local test extensions in the allowlist (${config.allowedExtensions.join(', ')}) can be called; real-world numbers are ${realWorldEnabled() ? `ENABLED subject to gateway country rules: pass the number in full E.164 with a leading + (e.g. +14155550123), still only with confirm=true; malformed and premium-rate numbers are refused` : 'disabled'}. Get explicit user approval for this specific call first, then pass confirm=true. Returns a call_id. Then loop wait_for_question(call_id, since_seq) to receive the agent's questions within ~100 ms and answer_question immediately.`,
+    inputSchema: {
+      ...outboundSchema,
+      confirm: z.boolean().describe('Must be true, and only after the user approved this call'),
+    },
+  }, wrap(async (a: any) => {
+    const r = await calls.makeCall(outboundRequest(a));
     return { call_id: r.id, callback_task_id: r.callbackTaskId, status: r.status, gateway: r.gateway, gateway_reason: r.gatewayReason, carrier_rate: r.carrierRate && { currency: r.carrierRate.currency, prefix: r.carrierRate.prefix, per_minute: r.carrierRate.perMinute }, mode: r.mode, language: r.language, handoff_mode: r.handoffMode, handoff_on_human: r.humanHandoffMode, note: r.mode === 'mock' ? 'GROK_MODE=mock: using local mock audio.' : undefined };
   }));
 
@@ -116,7 +146,7 @@ function buildServer(calls: CallManager, ari: Ari, disconnected: AbortSignal, al
   }, wrap((a: any) => {
     const r = calls.get(a.call_id);
     if (!r) throw new Error(`Unknown call ${a.call_id}`);
-    return { call_id: r.id, status: r.status, gateway: r.gateway, gateway_reason: r.gatewayReason, direction: r.direction, remote_party: r.remoteParty, created_at: r.createdAt, ringing_at: r.ringingAt, answered_at: r.answeredAt, ended_at: r.endedAt, end_reason: r.endReason, screened_count: r.screenedCount, handoff_mode: r.handoffMode, handoff_on_human: r.humanHandoffMode, handoff: readTranscript ? r.handoff : r.handoff && { mode: r.handoff.mode, state: r.handoff.state },
+    return { setup_receipt:r.endedAt ? mcpReceipt(r.setupReceipt) : undefined, call_id: r.id, status: r.status, gateway: r.gateway, gateway_reason: r.gatewayReason, direction: r.direction, remote_party: r.remoteParty, created_at: r.createdAt, ringing_at: r.ringingAt, answered_at: r.answeredAt, ended_at: r.endedAt, end_reason: r.endReason, screened_count: r.screenedCount, handoff_mode: r.handoffMode, handoff_on_human: r.humanHandoffMode, handoff: readTranscript ? r.handoff : r.handoff && { mode: r.handoff.mode, state: r.handoff.state },
       outbound_voicemail: readTranscript ? r.outboundVoicemail : undefined,
       pending_questions: readOperator ? calls.pendingQuestions(r.id).map((q) => ({ question_id: q.id, question: q.question, urgency: q.urgency })) : [] };
   }));

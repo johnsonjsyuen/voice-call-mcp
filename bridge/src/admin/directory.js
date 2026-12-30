@@ -51,6 +51,12 @@ export function callTable(rows, query, gateways = []) {
     </tr>`)}</tbody></table></div>`;
 }
 
+export function setupSummary(setup) {
+  return html`<div><strong>${[setup.line,setup.provider,setup.mode,setup.model,setup.voice].join(' · ')}</strong>
+    <small>Scripted disclosure ${setup.scriptedDisclosure?'configured':'off'}</small>
+    <small>Context categories · ${setup.context.map(c=>human(c)).join(', ')}</small></div>`;
+}
+
 export function callDetails({ call, gatewayName, carrier, questions, party, legs = [], deliveries = [], timeline = [] }) {
   const number = call.remoteParty || (call.direction === 'outbound' ? call.destination : '');
   const decision = call.decision;
@@ -78,6 +84,11 @@ export function callDetails({ call, gatewayName, carrier, questions, party, legs
     ${carrier ? info('Carrier', `${carrier.connected_seconds} s · ${carrier.prefix || 'No rate'} · ${carrier.currency} ${carrier.estimated_cost ?? 'unknown'}`) : ''}
     <div class="row wrap">
       ${call.callbackTaskId ? link('Expected call','task',call.callbackTaskId) : ''}</div>
+    ${call.endedAt && call.setupReceipt ? html`<details><summary>Call setup receipt</summary>
+      <p>Selected at dial time</p>${setupSummary(call.setupReceipt.selected)}
+      ${call.setupReceipt.sessionSubmitted ? html`<p>Submitted to the first voice session</p>${setupSummary(call.setupReceipt.sessionSubmitted)}` :
+        'No voice session submission recorded.'}
+      <small>${call.setupReceipt.sessionUpdateObserved ? 'Session update observed.' : 'Session update unconfirmed.'} Disclosure playback is unverified.</small></details>` : ''}
     ${decision ? html`<details><summary>Call decision</summary>
       ${info('Route',[decision.ruleName,human(decision.route),human(decision.fallback)].filter(Boolean).join(' · '))}
       ${info('Phone',[decision.extensionName,decision.extensionNumber].filter(Boolean).join(' · '))}

@@ -20,6 +20,7 @@ The tool descriptions the server sends are the authoritative reference; this pag
 
 | Tool | Arguments | What it does |
 |---|---|---|
+| `preview_call` | Same as `make_call` without `confirm` | Offline plan for clients with `calls:place`. No approval, call, task or line reservation. |
 | `make_call` | `destination`, `objective`, `confirm`, optional `instructions`, `conversation_context`, `context_pack`, `contact`, `callee_is_owner`, `maximum_duration`, `language`, `greeting_id`, `handoff`, `handoff_on_human`, `menu_choices`, `callback`, `outbound_voicemail` | Places a call. `confirm` must be `true`, and only after the user approved this call. `destination` is an allowed extension or, with real-world dialling on, a `+E.164` number. Returns `call_id` and the [gateway](configuration.md#mcp-gateway-policy) for real-world calls |
 | `list_callbacks` | none | Numbers, task IDs, claim and status. Times are Unix milliseconds. Excludes private task details |
 | `close_callback` | `task_id`, `status` | With owner approval, mark a task `completed` or `cancelled`. Stops any active AI session using its details |
@@ -43,6 +44,22 @@ a lost dial response before requesting another call.
 `gateway` and a separate [carrier estimate](configuration.md#carrier-rates) in `carrier` with `currency`,
 `prefix`, `per_minute`, `connected_seconds` and `estimated_cost`. Missing prices return a null prefix,
 rate and total. Free rates return zero. Older calls without a saved rate snapshot omit `carrier`.
+
+### Preview and receipt
+
+Use `preview_call` with the intended call inputs. An authorised `profile_id` overrides the line profile,
+which overrides the shared assistant. Each candidate shows the line, provider, mode, model, voice,
+scripted disclosure setting and initial voice context categories. Custom identifiers outside the built-in
+catalogue are masked as `custom`. Only the owner dashboard shows the phone-book category.
+MCP omits it from every preview candidate and receipt stage. Dynamic routes show `line: "unknown"` until live availability is checked.
+Preview skips credentials, live capacity and callback conflicts. Dialling rechecks the settings and needs
+separate approval. The dashboard’s outgoing routing page previews a destination without extra call context.
+
+For ended outbound calls, `get_call_status` (`calls:read`) and dashboard history show the setup receipt.
+`setup_receipt.selected` captures dial-time choices. `sessionSubmitted` appears only when the bridge sent
+the initial conversational session configuration. `sessionUpdateObserved` records a session update event.
+Neither proves disclosure playback or provider-side model resolution. The receipt follows call history
+retention. Existing call content and transcript permissions still apply separately.
 
 ### Fields of `make_call`
 

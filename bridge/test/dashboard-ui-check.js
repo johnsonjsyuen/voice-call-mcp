@@ -190,6 +190,10 @@ assert.equal(durationOptions(135,true).find(([v])=>v==='135')[1],'2 minutes 15 s
 assert.equal(scheduleText(settings.plan.schedules[0]),'Mon–Fri · All day');
 assert.match(String(calendarPage(settings)),/Desk &amp; lobby[\s\S]+Used by Android/);
 assert.match(String(routing(settings,'inbound')),/Ring Owner phone \(1005\)/);
+assert.match(String(routing(settings,'outbound')),/Preview call setup/);
+const internalOnly = {...settings,system:{...settings.system,gateways:[]}};
+assert.match(String(routing(internalOnly,'outbound')),/id="previewCall".*Extension or international number/s);
+assert.doesNotMatch(String(routing(internalOnly,'inbound')),/id="previewCall"/);
 assert.match(String(routing(settings,'outbound')),/Rates &amp; restrictions/);
 assert.doesNotMatch(String(routing(settings,'inbound')),/Higher priority wins/);
 for (const [mode,label] of [['fixed','Always use one gateway'],['any','Any free gateway'],['auto','Lowest available price']]) {

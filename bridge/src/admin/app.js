@@ -1,7 +1,7 @@
 import { reviewCleanup, softwarePanel, storagePanel } from './manager.js';
 import { installPickers } from './picker.js';
 import { $, dateStyle, displayDate, html, values, human, icon, stamp, time, button, link, empty, pill, textArea, input, modal, finder, options } from './view.js';
-import { callTable, voicemailList, callDetails, directory, contactForm, contactInput, contactKind, numberRow, suggestion, tasks, taskDetails, expectForm, expectationData, expectationFields, endTask } from './directory.js';
+import { setupSummary, callTable, voicemailList, callDetails, directory, contactForm, contactInput, contactKind, numberRow, suggestion, tasks, taskDetails, expectForm, expectationData, expectationFields, endTask } from './directory.js';
 import { calendarPage, calendarEditor, periodFields, periodRow, readCalendar } from './calendar.js';
 import { equipmentEditor, equipmentFields, equipmentData, insertPrefix } from './equipment.js';
 import { routing, phoneNames, routeName, routeResult, ruleEditor, ruleVisibility, readRule } from './routing.js';
@@ -1059,6 +1059,15 @@ async function submit(form) {
       return notify('Saved.');
     }
     case 'settings': return apply(formChanges(form),promptChanges(form));
+    case 'previewCall': {
+      const result = await api('previewCall',data);
+      if (form.isConnected && JSON.stringify(data)===JSON.stringify(values(form))) {
+        form.querySelector('output').innerHTML = html`<small>${result.line==='unknown'
+          ? 'Line unknown until dialling. Eligible setups' : 'Planned setup'}</small>
+          ${result.candidates.map(setupSummary)}`;
+      }
+      return;
+    }
     case 'rates': {
       const changes = {};
       const lineName = id=>settings.system.gateways.find(g=>g.id===id)?.name || 'Gateway';
@@ -1161,7 +1170,8 @@ document.addEventListener('input', ({target}) => {
     }
     dependencies();
     if ($('#rates')) $('#preview').replaceChildren();
-  } else if (target.closest('#rates')) $('#preview').replaceChildren();
+  } else if (target.closest('#previewCall')) $('#previewCall output').replaceChildren();
+  else if (target.closest('#rates')) $('#preview').replaceChildren();
 });
 
 async function run(control, work) {

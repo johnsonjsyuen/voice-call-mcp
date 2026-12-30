@@ -82,9 +82,9 @@ const ari = new FakeAri();
 const calls = new CallManager(ari as any);
 const server = startMcp(calls,ari as any);
 await once(server,'listening');
-async function tool(name:string,args:object={}) {
+async function tool(name:string,args:object={},accessToken=token) {
   const url = 'http://127.0.0.1:'+(server.address() as {port:number}).port+'/mcp';
-  const res = await fetch(url,{method:'POST',headers:{connection:'close',authorization:'Bearer '+token,accept:'application/json, text/event-stream',
+  const res = await fetch(url,{method:'POST',headers:{connection:'close',authorization:'Bearer '+accessToken,accept:'application/json, text/event-stream',
     'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:args}})});
   const body:any = await res.json();
   assert(!JSON.stringify(body).includes(key));
@@ -105,7 +105,21 @@ peer.on('connection',(ws,req)=>{
 const send = (event:object)=>socket.send(JSON.stringify(event));
 try {
   assert.equal(JSON.parse(await tool('get_system_status')).voice_provider,'openai');
-  const dial = {destination:'1001',objective:'Synthetic call',confirm:true};
+  const dial = {destination:'1001',objective:'Synthetic call',confirm:true,context_pack:'synthetic-private-pack',
+    contact:'synthetic-private-contact',instructions:'synthetic-private-instructions'};
+  const plan = JSON.parse(await tool('preview_call',{...dial,profile_id:profile.id}));
+  assert.equal(plan.candidates[0].voice,'cedar');
+  assert.equal(plan.candidates[0].mode,'live');
+  assert.equal(plan.candidates[0].scriptedDisclosure,false);
+  assert.deepEqual(plan.candidates[0].context,['base_prompt','party_number','objective','instructions','approved_contact','context_pack']);
+  assert.doesNotMatch(JSON.stringify(plan),/1001|Synthetic call|synthetic-|Desk|wss?:/);
+  assert.match(await tool('preview_call',dial),/Cannot preview/);
+  assert.equal(peer.clients.size,0);
+  const db = database();
+  db.prepare('UPDATE assistants SET agent_id=? WHERE id=?').run('assigned',profile.id);
+  assert.match(await tool('preview_call',{...dial,profile_id:profile.id}),/Cannot preview/);
+  assert.equal(calls.previewCall({...dial,profileId:profile.id,agentId:'assigned'}).candidates[0].voice,'cedar');
+  db.prepare('UPDATE assistants SET agent_id=NULL WHERE id=?').run(profile.id);
   assert.match(await tool('make_call',dial),/scripted disclosure/);
   assert.equal(originated,0);
   const inbound = {type:'StasisStart',args:['inbound','1001','internal'],channel:{id:'in',dialplan:{exten:'1002'}}};
@@ -127,7 +141,23 @@ try {
   assert.equal(originated,0);
   saveSettings({VOICE_GREETINGS:'[]'});
   reloadPreferences();
+  saveSettings({OPENAI_REALTIME_VOICE:'cedar'});
+  reloadPreferences();
+  const before = JSON.parse(await tool('preview_call',dial));
+  assert.equal(before.candidates[0].voice,'cedar');
+  saveSettings({OPENAI_REALTIME_VOICE:'marin'});
+  reloadPreferences();
+  const {createMcpClient} = await import('../src/access-store.ts');
+  const {saveContact} = await import('../src/phone-book.ts');
+  const place = createMcpClient(config.dataDir,'Synthetic placement',['calls:place']).token;
+  const read = createMcpClient(config.dataDir,'Synthetic status',['calls:read']).token;
+  const unmatched = await tool('preview_call',dial,place);
+  saveContact({name:'Synthetic contact',kind:'person',numbers:[{number:dial.destination}],note:'synthetic-private-note'});
+  assert.equal(await tool('preview_call',dial,place),unmatched);
+  assert.doesNotMatch(unmatched,/phone_book/);
+  assert(calls.previewCall(dial).candidates[0].context.includes('phone_book'));
   const {call_id} = JSON.parse(await tool('make_call',dial));
+  assert.equal(JSON.parse(await tool('get_call_status',{call_id})).setup_receipt,undefined);
   assert.equal(originated,1);
   ari.emit('event',{type:'StasisStart',args:['outbound',call_id],channel:{id:'out-'+call_id}});
   const audio = Buffer.alloc(160,255);
@@ -176,6 +206,31 @@ try {
   await until(()=>disconnected);
   assert.equal(calls.get(call_id)?.endReason,'ai_disconnected');
   assert(!JSON.stringify(calls.get(call_id)).includes(key));
+  ari.emit('event',{ type:'ChannelDestroyed',cause:16,channel:{id:'out-'+call_id} });
+  await until(()=>!!calls.get(call_id)?.endedAt);
+  const receipt = JSON.parse(await tool('get_call_status',{call_id})).setup_receipt;
+  assert.equal(receipt.selected.voice,'marin');
+  assert.equal(receipt.sessionSubmitted.voice,session.audio.output.voice);
+  assert.equal(receipt.sessionSubmitted.model,model);
+  assert.equal(receipt.sessionSubmitted.mode,'mock');
+  assert.equal(receipt.sessionUpdateObserved,true);
+  assert.doesNotMatch(JSON.stringify(receipt),/1001|Synthetic call|synthetic-|Desk|wss?:/);
+  const row = database().prepare('SELECT metadata FROM call_records WHERE id=?').get(call_id);
+  const ownerReceipt = JSON.parse(String(row?.metadata)).setupReceipt;
+  assert(ownerReceipt.selected.context.includes('phone_book'));
+  assert(ownerReceipt.sessionSubmitted.context.includes('phone_book'));
+  assert.doesNotMatch(JSON.stringify(receipt),/phone_book/);
+  assert.deepEqual(JSON.parse(await tool('get_call_status',{call_id},read)).setup_receipt,receipt);
+  const {pruneHistory,writeCall} = await import('../src/history-schema.ts');
+  // Persist a second fixture without a directory match and compare the entire receipt.
+  const other = 'call_20260101000000_abcdef';
+  const plain = JSON.parse(unmatched).candidates[0];
+  writeCall(db,{id:other,direction:'outbound',status:'completed',createdAt:new Date().toISOString(),
+    endedAt:new Date().toISOString(),setupReceipt:{selected:plain,sessionSubmitted:plain,sessionUpdateObserved:true}},null);
+  assert.deepEqual(JSON.parse(await tool('get_call_status',{call_id:other},read)).setup_receipt,receipt);
+  db.prepare('UPDATE retention_policy SET history_days=1').run();
+  pruneHistory(db,Date.now()+2*86400000);
+  assert.equal(db.prepare('SELECT metadata FROM call_records WHERE id=?').get(call_id),undefined);
 } finally {
   await calls.shutdown();
   server.close();
