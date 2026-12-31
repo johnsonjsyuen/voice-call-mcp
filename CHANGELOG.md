@@ -5,7 +5,7 @@ minor versions may include breaking changes.
 
 ## Unreleased
 
-- Add rolling offline transcription for live listen calls. MCP clients can poll provisional text while a menu is still speaking.
+- Add rolling offline transcription for live listen calls. MCP clients can poll provisional text while a menu is still speaking. Provisional requests use a separate CPU recognition instance so final transcripts and readiness checks can proceed concurrently.
 
 - Use [local Cohere and Kokoro](docs/local-speech.md) for live listen, answer screening, voicemail and post-transfer monitoring. Configure `COHERE_PORT` before using these features. Playback stays local.
 - OpenAI conversations now use one Realtime model. Caller transcripts require local recognition. Without it, the agent can still speak and use tools.

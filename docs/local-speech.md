@@ -59,7 +59,7 @@ python3.11 -m venv .venv-tts
 Start each companion in its own terminal from the repo root. Substitute your local paths.
 
 ```sh
-.venv-asr/bin/python scripts/cohere-asr.py /models/cohere-transcribe-2.0-nano --port 8895
+.venv-asr/bin/python scripts/cohere-asr.py /models/cohere-transcribe-2.0-nano --port 8895 --rolling
 ```
 
 ```sh
@@ -83,13 +83,20 @@ confirmation, then lack evidence to proceed. For live OpenAI calls only a
 nonempty result for the latest local utterance can authorise a callback. A
 new speech start, missing result or recognition failure invalidates prior text.
 
-Live listen also sends a growing snapshot every two seconds of buffered
-turn audio when the recogniser is idle. A busy interval is skipped. An
-in-flight snapshot can finish before a queued final request starts, but its
-result is discarded once that turn stops. Snapshot failures are ignored.
-The full turn follows the existing final recognition path. At hangup the
+Live listen sends a growing snapshot every two seconds of buffered turn audio
+when the bridge has no recognition request pending for that call. The bridge
+skips busy intervals, gives each snapshot two seconds to respond, and cancels
+its request when the turn stops. The companion loads a separate CPU model
+instance for previews before accepting requests. Final turns and readiness
+checks can proceed while a preview is running. A busy worker skips new previews.
+Updating the bridge alone with an older companion still works for final
+transcripts. Update the companion script to enable previews.
+
+The extra CPU model uses additional memory. The `--rolling` flag enables it.
+Omit the flag to load one model and serve final transcripts only.
+On CPU-only hosts both recognition paths share CPU capacity. At hangup the
 bridge ends the current turn immediately and waits up to five seconds for
-pending local transcripts.
+pending final transcripts.
 [Transcript polling](mcp.md#transcript-waits) exposes the latest provisional
 text separately from the final transcript. Use only completed transcripts
 for supervised handoff decisions and call records.

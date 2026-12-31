@@ -9,6 +9,7 @@ process.env = { DATA_DIR: testDataDir(), GROK_MODE: 'mock' };
 const { LocalAsr, asrPort, probeAsr } = await import('../src/local-asr.ts');
 const signal = AbortSignal.timeout(8000);
 const requests: Buffer[] = [];
+const requestPaths: string[] = [];
 let health = 'ready';
 let respond = (res: ServerResponse) => { res.end('synthetic'); };
 const server = createServer(async (req, res) => {
@@ -19,12 +20,13 @@ const server = createServer(async (req, res) => {
     assert.equal(req.method, 'GET');
     return res.end(health);
   }
-  assert.equal(req.url, '/transcribe');
+  assert(req.url === '/transcribe' || req.url === '/transcribe/partial');
   assert.equal(req.method, 'POST');
   assert.equal(req.headers['content-type'], 'audio/x-pcm-s16le-8000');
   const chunks: Buffer[] = [];
   for await (const chunk of req) chunks.push(chunk);
   requests.push(Buffer.concat(chunks));
+  requestPaths.push(req.url);
   respond(res);
 }).listen(0, '127.0.0.1');
 await once(server, 'listening', { signal });
@@ -137,10 +139,11 @@ try {
   });
   assert.equal(requests.at(-1)?.length, 4.5 * 16000);
   assert.deepEqual(requests.at(-1)?.subarray(0, revisedSnapshot.length), revisedSnapshot);
+  assert.deepEqual(requestPaths.slice(rollingRequests), ['/transcribe/partial', '/transcribe/partial', '/transcribe']);
   rolling.close();
 
-  // Skip the 4s snapshot while the 2s request is pending. A late response
-  // must never produce a partial after the end of the turn.
+  // Skip the 4s snapshot while the 2s request is pending. A stalled
+  // snapshot cannot reserve a final slot after the end of the turn.
   const busy = new LocalAsr(true);
   await busy.connect();
   const busyRequests = requests.length;
@@ -149,48 +152,60 @@ try {
   const busyPartial = new Promise<ServerResponse>(resolve => { respond = resolve; });
   busy.appendAudio(long);
   const slowPartial = await busyPartial;
+  const cancelledAtStop = once(slowPartial, 'close', { signal: AbortSignal.timeout(1000) });
+  respond = res => res.end('whole turn');
   busy.appendAudio(long);
   busy.appendAudio(silent);
-  respond = res => res.end('whole turn');
-  slowPartial.end('late hypothesis');
-  assert.equal((await once(busy, 'event', { signal }))[0].type, done);
-  assert.deepEqual(busyEvents.map(e => e.type), [start, stop, done]);
-  assert.equal(requests.length, busyRequests + 2);
+  assert.equal((await once(busy, 'event', { signal: AbortSignal.timeout(1000) }))[0].type, done);
+  await cancelledAtStop;
+  assert.deepEqual(requestPaths.slice(busyRequests), ['/transcribe/partial', '/transcribe']);
   assert.equal(requests.at(-1)?.length, 4.5 * 16000);
+  for (let i = 0; i < 3; i++) {
+    busy.appendAudio(turn);
+    assert.equal((await once(busy, 'event', { signal }))[0].type, done);
+  }
+  assert.deepEqual(busyEvents.filter(e => e.type === done).map(e => e.item_id), ['asr-1', 'asr-2', 'asr-3', 'asr-4']);
+  assert(!busyEvents.some(e => e.type === partial));
+  assert(busy.open);
   busy.close();
 
-  // A running partial leaves all three final slots available. Hangup flushes
-  // the third turn immediately and waits for final results, even while busy.
+  // Hangup flushes the active turn immediately, even if the snapshot never responds.
   const draining = new LocalAsr(true);
   await draining.connect();
   const drainEvents: typeof events = [];
   draining.on('event', e => drainEvents.push(e));
   const drainPartial = new Promise<ServerResponse>(resolve => { respond = resolve; });
+  const drainRequests = requests.length;
   draining.appendAudio(long);
   const pendingPartial = await drainPartial;
-  draining.appendAudio(silent);
-  draining.appendAudio(turn);
-  draining.appendAudio(speech);
-  const drained = draining.drain();
-  assert.equal(drainEvents.at(-1)?.type, stop);
+  const cancelledAtDrain = once(pendingPartial, 'close', { signal: AbortSignal.timeout(1000) });
   respond = res => res.end('completed during drain');
-  pendingPartial.end('stale during drain');
+  const finalAtDrain = once(draining, 'event', { signal: AbortSignal.timeout(1000) });
+  const drained = draining.drain();
+  assert.equal((await finalAtDrain)[0].type, stop);
+  assert.equal((await once(draining, 'event', { signal: AbortSignal.timeout(1000) }))[0].type, done);
+  await cancelledAtDrain;
   await drained;
-  assert.deepEqual(drainEvents.filter(e => e.type === done).map(e => e.item_id), ['asr-1', 'asr-2', 'asr-3']);
-  assert(!drainEvents.some(e => e.type === partial));
+  assert.deepEqual(drainEvents.map(e => e.type), [start, stop, done]);
+  assert.deepEqual(requestPaths.slice(drainRequests), ['/transcribe/partial', '/transcribe']);
+  assert.deepEqual(requests.at(-1), requests[drainRequests]);
   draining.close();
 
-  const failedPartial = new LocalAsr(true);
-  await failedPartial.connect();
-  const failure = new Promise<ServerResponse>(resolve => { respond = resolve; });
-  failedPartial.appendAudio(long);
-  const rejectedPartial = await failure;
-  rejectedPartial.writeHead(503).end();
-  respond = res => res.end('final after failure');
-  failedPartial.appendAudio(silent);
-  assert.equal((await once(failedPartial, 'event', { signal }))[0].transcript, 'final after failure');
-  assert(failedPartial.open);
-  failedPartial.close();
+  // Old companions reject the new path, and a busy companion skips previews.
+  // Both responses leave final recognition available.
+  for (const status of [400, 503]) {
+    const failedPartial = new LocalAsr(true);
+    await failedPartial.connect();
+    const failure = new Promise<ServerResponse>(resolve => { respond = resolve; });
+    failedPartial.appendAudio(long);
+    const rejectedPartial = await failure;
+    rejectedPartial.writeHead(status).end();
+    respond = res => res.end('final after failure');
+    failedPartial.appendAudio(silent);
+    assert.equal((await once(failedPartial, 'event', { signal }))[0].transcript, 'final after failure');
+    assert(failedPartial.open);
+    failedPartial.close();
+  }
 
   const closedPartial = new LocalAsr(true);
   await closedPartial.connect();

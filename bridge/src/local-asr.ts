@@ -11,13 +11,14 @@ export function asrPort(): number | undefined {
     ? +value : undefined;
 }
 
-// Neither endpoint accepts URLs, redirects, credentials or caller context.
-function companion(port: number, signal: AbortSignal, pcm?: Buffer): Promise<string> {
+// Endpoints accept neither caller context nor connection details.
+function companion(port: number, signal: AbortSignal, pcm?: Buffer, partial = false): Promise<string> {
   return new Promise((resolve, reject) => {
     const fail = () => reject(new Error('Local speech recognition unavailable.'));
     const req = request({
       hostname: '127.0.0.1', port, agent: false, signal,
-      path: pcm ? '/transcribe' : '/health', method: pcm ? 'POST' : 'GET',
+      path: partial ? '/transcribe/partial' : pcm ? '/transcribe' : '/health',
+      method: pcm ? 'POST' : 'GET',
       headers: pcm ? { 'content-type': 'audio/x-pcm-s16le-8000', 'content-length': pcm.length } : {},
     }, res => {
       const size = Number(res.headers['content-length']);
@@ -72,7 +73,7 @@ export class LocalAsr extends EventEmitter {
   private silenceTimer?: NodeJS.Timeout;
   private queue: Turn[] = [];
   private work?: Promise<void>;
-  private partialInFlight = false;
+  private partial?: AbortController;
   private draining = false;
   private readonly rolling: boolean;
 
@@ -135,9 +136,9 @@ export class LocalAsr extends EventEmitter {
         this.emit('event', { type: 'input_audio_buffer.speech_started', item_id: this.speaking });
       }
       if (this.speaking && (this.quiet >= 25 || this.frames.length >= 1500)) this.endpoint();
-      else if (this.open && this.rolling && this.speaking && !this.work &&
+      else if (this.open && this.rolling && this.speaking && !this.work && !this.partial &&
           this.frames.length % partialIntervalFrames === 0) {
-        this.work = this.transcribe({ item_id: this.speaking, audio: Buffer.concat(this.frames) });
+        void this.transcribePartial(this.speaking);
       }
     }
     if (!this.open) return;
@@ -147,8 +148,8 @@ export class LocalAsr extends EventEmitter {
 
   private endpoint() {
     if (!this.open || !this.speaking) return;
-    // A speculative request does not consume one of the three final-turn slots.
-    if (this.queue.length >= (this.partialInFlight ? 3 : 2)) return this.close(1011);
+    if (this.queue.length >= 2) return this.close(1011);
+    this.partial?.abort();
     const item_id = this.speaking;
     this.speaking = undefined;
     this.loud = this.quiet = 0;
@@ -160,27 +161,30 @@ export class LocalAsr extends EventEmitter {
     if (this.open && !this.work) this.work = this.transcribe();
   }
 
-  private async recognize(audio: Buffer) {
+  private async recognize(audio: Buffer, partial?: AbortSignal) {
     const samples = decode(audio);
     const pcm = Buffer.alloc(samples.length * 2);
     for (let i = 0; i < samples.length; i++) pcm.writeInt16LE(samples[i], i * 2);
-    const signal = AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(10000)]);
-    return (await companion(this.port!, signal, pcm)).trim();
+    const deadline = AbortSignal.timeout(partial ? 2000 : 10000);
+    const signal = AbortSignal.any(partial ? [this.lifetime.signal, deadline, partial] : [this.lifetime.signal, deadline]);
+    return (await companion(this.port!, signal, pcm, !!partial)).trim();
   }
 
-  private async transcribe(partial?: Turn) {
+  private async transcribePartial(item_id: string) {
+    const controller = new AbortController();
+    this.partial = controller;
     try {
-      if (partial) {
-        this.partialInFlight = true;
-        const transcript = await this.recognize(partial.audio).catch(() => undefined);
-        this.partialInFlight = false;
-        if (this.open && this.speaking === partial.item_id && transcript !== undefined) {
-          this.emit('event', {
-            type: 'conversation.item.input_audio_transcription.partial',
-            item_id: partial.item_id, transcript,
-          });
-        }
+      const transcript = await this.recognize(Buffer.concat(this.frames), controller.signal).catch(() => undefined);
+      if (this.open && this.speaking === item_id && transcript !== undefined) {
+        this.emit('event', { type: 'conversation.item.input_audio_transcription.partial', item_id, transcript });
       }
+    } finally {
+      this.partial = undefined;
+    }
+  }
+
+  private async transcribe() {
+    try {
       while (this.open && this.queue.length) {
         const { item_id, audio } = this.queue.shift()!;
         const transcript = await this.recognize(audio);
