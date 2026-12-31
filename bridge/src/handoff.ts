@@ -39,6 +39,7 @@ export class Handoffs {
     if (!transfersEnabled()) throw new Error('Transfers are disabled by HANDOFF_ALLOWED_MODES.');
     if (rt.script || (rt.rec.decision?.provider==='openai' && !p.humanAnswer && (!rt.disclosed || rt.greetingChoices || rt.rec.endReason)))
       throw new Error('Wait for the opening and scripted speech to finish.');
+    if (rt.humanWait) throw new Error('Cancel pending human detection before transferring.');
     if (rt.outboundAnswer?.active && !p.humanAnswer) throw new Error('The outbound answer is still being handled.');
     const m = p.mode ?? rt.rec.handoffMode ?? 'off';
     if (rt.ended || rt.ending || rt.rec.status !== 'answered' || rt.aiDetached) throw new Error(`Call ${rt.rec.id} is not answered/active.`);
@@ -208,6 +209,8 @@ export class Handoffs {
           return;
         }
       } else if (!await this.holdCaller(rt, h)) return;
+      // The owner may have stopped the call while the PBX was setting up hold.
+      if (rt.ended || rt.ending || rt.rec.endReason) return;
       if (h.listener) {
         if (h.ownerGone) await this.failHandoff(rt, 'unavailable');
         else if (h.listener === 'listening') await this.ownerReady(rt);
@@ -219,7 +222,7 @@ export class Handoffs {
       if (rt.handoff === h && !rec.handoff.answeredAt) await this.failHandoff(rt, 'unavailable');
       return;
     }
-    if (h.humanAnswer && (rt.ended || h.ownerGone || rt.handoff !== h)) {
+    if ((h.humanAnswer || rec.callMode === 'listen') && (rt.ended || rec.endReason || h.ownerGone || rt.handoff !== h)) {
       await this.host.ari.hangup(h.ownerChannelId).catch(() => undefined);
       return;
     }

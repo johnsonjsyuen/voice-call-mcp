@@ -23,6 +23,17 @@ export function classifyAnswerTranscript(text: string): AnswerKind {
   return 'unknown';
 }
 
+// Queues often end with a named introduction. Keep this separate from the
+// initial answer classifier so ordinary outbound voicemail handling is unchanged.
+export function queueGreeting(text: string): boolean {
+  const kind = classifyAnswerTranscript(text);
+  if (kind !== 'unknown') return kind === 'human';
+  const words = text.toLowerCase().replace(/[’']/g, "'").replace(/\s+/g, ' ').trim();
+  const introduction = words.replace(/^(?:hello|hi|good morning|good afternoon|(?:thanks|thank you) for (?:waiting|holding))[,!. ]+/, '');
+  const offer = introduction.replace(/^(?:this is |my name is |you're speaking (?:to|with) )?[a-z'-]{2,24}(?: speaking)?[,!. ]+(?=how )/, '');
+  return /^how (?:can|may) i (?:help|assist)(?: you)?(?: today)?[?.!]*$/.test(offer);
+}
+
 const DIGITS: Record<string, string> = {
   zero: '0', one: '1', two: '2', three: '3', four: '4', five: '5', six: '6',
   seven: '7', eight: '8', nine: '9', star: '*', pound: '#',

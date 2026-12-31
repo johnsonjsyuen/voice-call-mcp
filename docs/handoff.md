@@ -78,6 +78,39 @@ a short message. With a callback task and an approved return number, it asks the
 that number. The existing `handoff_unanswered` event carries the message and linked task ID when
 available. The agent attempts the owner ring once per call.
 
+## Wait for a human after a menu
+
+For a mixed keypad and spoken menu, start a [listen call](mcp.md#outbound-call-modes).
+Use manual controls until the queue starts. If the owner requested a transfer on human
+answer, call `wait_for_human` with `call_id`, `on_human: "cold_handoff"` and `confirm: true`.
+This requires cold transfer, `calls:control`, `calls:transcript` and the assigned agent, if any.
+The tool returns immediately. Pass its `next_seq` as `since_seq` to
+[`wait_for_call_event`](mcp.md#operator-questions) with the same call ID and `calls:read`.
+Keep following [caller transcripts](mcp.md#transcript-waits) alongside these events.
+If the client can run only one wait at a time, alternate short event waits with transcript snapshots.
+
+The bridge considers new English caller transcripts only. It reuses the answer classifier,
+waits 900 ms for a possible continuation and attempts one cold transfer. Further speech
+can invalidate a greeting. No additional voice session opens. Detection is approximate.
+A recording can sound human and an unfamiliar greeting may be missed. Keep supervising
+until connected or the call ends. The original duration limit still applies.
+
+| Situation | Operator action |
+|---|---|
+| A person has already answered | Use the authorised `handoff_call` directly. Earlier greetings are ignored. |
+| More menu prompts or a missed human greeting | Send `on_human: "cancel"` with the call ID before using manual controls. Check `get_call_status` for `waiting_for_human: true` or a transfer in progress. |
+| Transfer already started | Check handoff status. Cancelling detection cannot recall a ring. |
+| Stop requested | Use `hang_up` immediately. Do not redial. |
+| Access revoked or transfer unavailable | Detection stops. Check for a cancelled or failed handoff. |
+| Owner misses the ring | Listening resumes without an automatic retry. Ask before another attempt. |
+
+### Synthetic verification
+
+Use the [mock workflow](../CONTRIBUTING.md#development). Check hold messages, menus,
+recording cues, greetings and split speech separately. Exercise the complete menu through
+transfer, cancellation during the delay and hangup while armed in
+[`scripted-check.ts`](../bridge/test/scripted-check.ts). Only the first flow should ring.
+
 ## What happens
 
 ```mermaid
