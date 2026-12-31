@@ -65,7 +65,8 @@ It publishes MCP on host loopback using `MCP_LISTEN_PORT`, with the container li
 | `OPENAI_REALTIME_MODEL` | `gpt-realtime-2.1-mini` | OpenAI Realtime model ID |
 | `OPENAI_REALTIME_VOICE` | `marin` | Built-in OpenAI voice |
 | `GROK_VOICE` | `eve` | Select a [built-in voice or custom ID](https://docs.grok.com/developers/model-capabilities/audio/speech-to-speech#available-voices) under **Voice & languages** |
-| `GROK_LANGUAGE_HINT` | `en` | Transcription hint |
+| `GROK_LANGUAGE_HINT` | `en` | xAI transcription hint |
+| `COHERE_PORT` | Empty | Loopback [offline recognition](local-speech.md#local-companions), e.g. `8895`. Required for live listen, answer screening and voicemail. Also enables local monitoring and OpenAI caller transcripts. |
 | `INBOUND_VOICE_LANGUAGE` / `OUTBOUND_VOICE_LANGUAGE` | `en` | Preferred spoken language for each direction, e.g. `es` or `pt-BR` |
 | `VOICE_LANGUAGE_POLICY` | `all` | `all`, `allowlist` or `blocklist` |
 | `VOICE_LANGUAGES` | (empty) | Comma-separated language codes. Each entry covers every regional variant. Both defaults must be permitted |
@@ -90,17 +91,18 @@ routing and MCP credentials stay unchanged. Mock mode uses only the mock key.
 **Mock voice alone does not prevent real dialling.** Run `node test/openai-check.ts`
 from `bridge/` after `npm ci` for an isolated test with a fake PBX.
 
-Live calls send audio, instructions, call context and tool results to OpenAI over
+Active OpenAI agents send audio, instructions, call context and tool results to OpenAI over
 the [Realtime WebSocket](https://developers.openai.com/api/docs/guides/voice-websockets).
 The [default model](https://developers.openai.com/api/docs/models/gpt-realtime-2.1-mini)
-uses PCMU audio and server VAD with automatic interruption. Caller transcription
-uses `gpt-transcribe` and the two-letter part of `GROK_LANGUAGE_HINT` when available.
+uses PCMU audio and server VAD with automatic interruption. The bridge requests no additional transcription model.
+[Local Cohere](local-speech.md#implementation-contract) supplies caller transcripts when available.
+Without it OpenAI can converse but transcript-dependent features such as callback confirmation cannot rely on caller text.
 Grok tool nesting and explicit barge-in cancellation settings only apply to xAI.
-Check Platform usage for model and transcription charges. OpenAI voice estimates
+Check Platform usage for Realtime charges. OpenAI voice estimates
 are unavailable (`estimated_cost_usd` is null). Carrier estimates remain separate.
 
 OpenAI supports `handoff_on_human` and `menu_choices` through the existing answer
-detector and Asterisk keypad controls. The classifier's audio is never played.
+detector and Asterisk keypad controls. Live screening uses local Cohere and bridge rules before an agent connects.
 When disclosure is enabled it plays after a likely human answers, before the
 owner's phone rings. A warm transfer keeps the brief private.
 
@@ -261,7 +263,7 @@ and [install and reload the updated dialplan](asterisk.md) before enabling this 
 phone for up to the configured time. If you pick up, you talk directly to the caller. Busy, unreachable
 and unanswered calls go to voicemail. A caller who hangs up while ringing leaves no message.
 
-Live mode uses Grok Voice or local Kokoro for the greeting and the selected realtime provider for transcription. Voicemail has no conversational
+Live voicemail requires local Kokoro for the greeting and Cohere for caller transcription. Voicemail has no conversational
 tools or access to your standing instructions. The host saves caller details and a transcript without
 an audio file. See [Call Operator delivery](mcp.md#voicemail).
 
@@ -269,7 +271,7 @@ an audio file. See [Call Operator delivery](mcp.md#voicemail).
 
 Opt in for a particular call with [`make_call.outbound_voicemail`](mcp.md#fields-of-make_call) and enable
 a return-call task with `callback`. Approve a name and brief reason that can be left on a recording.
-For a call in another language, write the reason and callback request in that language.
+Live detection and message playback use [local speech](local-speech.md#local-companions). The supplied recogniser uses English.
 
 | Variable | Default | Notes |
 |---|---|---|

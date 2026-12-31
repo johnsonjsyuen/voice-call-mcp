@@ -92,12 +92,58 @@ async function request(args: object, bearer = token, signal?: AbortSignal) {
 try {
   const readOnly = createMcpClient(dir, 'Synthetic status reader', ['calls:read']);
   assert.equal((await request({}, readOnly.token)).isError, true);
-  for (const invalid of [{ roles: [] }, { roles: ['invalid'] }, { timeout_s: -1 }, { call_id: 'unknown' }]) {
+  for (const invalid of [{ roles: [] }, { roles: ['invalid'] }, { since_partial_seq: -1 }, { timeout_s: -1 }, { call_id: 'unknown' }]) {
     assert.equal((await request(invalid)).isError, true);
   }
   const snapshot = JSON.parse((await request({})).content[0].text);
   assert.deepEqual(snapshot.entries, a.rec.transcript);
   const args = { since_index: snapshot.next_index, timeout_s: 20, roles: ['caller'] };
+  const partialArgs = { ...args, since_partial_seq: 0 };
+  const partialPoll = request(partialArgs);
+  const finalPoll = request(args);
+  await untilWaiting(2);
+  const seqBeforePartial = calls.eventSeq;
+  records.setPartialTranscript(b, { item_id: 'b-1', text: 'Different call partial' });
+  assert.equal(waiters(), 2);
+  const partial = { item_id: 'asr-1', text: 'Synthetic partial' };
+  records.setPartialTranscript(a, partial);
+  const provisional = JSON.parse((await partialPoll).content[0].text);
+  assert.deepEqual(provisional, {
+    call_id: id, status: 'answered', entries: [], next_index: snapshot.next_index, timed_out: false,
+    next_partial_seq: 1, partial,
+  });
+  assert.equal(waiters(), 1);
+  assert.equal(calls.eventSeq, seqBeforePartial);
+  assert.deepEqual(a.rec.transcript, snapshot.entries);
+  calls.calls.delete(id);
+  assert.deepEqual(records.get(id)?.transcript, snapshot.entries);
+  calls.calls.set(id, a);
+  partialArgs.since_partial_seq = provisional.next_partial_seq;
+
+  const revision = request(partialArgs);
+  await untilWaiting(2);
+  records.setPartialTranscript(a, partial);
+  assert.equal(waiters(), 2);
+  const revised = { ...partial, text: 'Revised prompt' };
+  records.setPartialTranscript(a, revised);
+  const replaced = JSON.parse((await revision).content[0].text);
+  assert.deepEqual(replaced.partial, revised);
+  assert.equal(replaced.next_partial_seq, 2);
+  const operatorOnly = JSON.parse((await request({ since_partial_seq: 0, roles: ['operator'] })).content[0].text);
+  assert.equal('partial' in operatorOnly, false);
+  const withoutOptIn = JSON.parse((await request({})).content[0].text);
+  assert.equal('partial' in withoutOptIn, false);
+  partialArgs.since_partial_seq = replaced.next_partial_seq;
+  const clearing = request(partialArgs);
+  await untilWaiting(2);
+  records.setPartialTranscript(a, null);
+  const cleared = JSON.parse((await clearing).content[0].text);
+  assert.equal(cleared.partial, null);
+  assert.equal(cleared.next_partial_seq, 3);
+  assert.deepEqual(cleared.entries, []);
+  records.addTranscript(a, 'caller', 'Final prompt');
+  assert.deepEqual(JSON.parse((await finalPoll).content[0].text).entries, [a.rec.transcript.at(-1)]);
+  args.since_index = a.rec.transcript.length;
   const pending = request(args);
   await untilWaiting(1);
   records.addTranscript(a, 'event', 'Excluded');

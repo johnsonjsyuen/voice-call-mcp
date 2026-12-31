@@ -24,7 +24,7 @@ trap cleanup EXIT
 cd "$work"
 unset ENV_FILE OUT_DIR COMPOSE_FILE COMPOSE_ENV_FILES
 mkdir scripts prompts asterisk test
-cp "$root"/bridge/test/{sip-ua,sip-handoff,phone-audio,e2e,inbound-hangup,inbound-delay}.ts test/
+cp "$root"/bridge/test/{sip-ua,sip-handoff,phone-audio,e2e,inbound-hangup,inbound-delay,test-data,local-asr-check,offline-routing-check}.ts test/
 cp "$root"/scripts/{init-env,render-config}.sh scripts/
 cp "$root"/prompts/{base,operator-rules}.md prompts/
 cp -R "$root/asterisk/templates" asterisk/
@@ -74,6 +74,8 @@ start_bridge() {
 start_bridge
 docker exec "$bridge" sh -ec '
   node --version
+  node test/local-asr-check.ts
+  node test/offline-routing-check.ts
   node test/sip-ua.ts register
   node test/sip-ua.ts echo
   TEST_CALL_MODES=1 node test/e2e.ts

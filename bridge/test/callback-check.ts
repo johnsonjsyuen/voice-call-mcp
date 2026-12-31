@@ -89,7 +89,21 @@ await confirm(first);
 await confirm(first, 'I am the owner.');
 await confirm(first, 'About a dinner booking or a team lunch.');
 assert.equal(first.rec.callbackTaskId, undefined);
+// Agent tool calls can race local recognition. A matching old utterance must
+// not unlock a task while the newest utterance is missing, pending or failed.
+const initialMode = first.rec.mode, initialProvider = first.rec.decision.provider;
+first.rec.mode = 'live';
+first.rec.decision.provider = 'openai';
 await confirm(first, 'I am calling about the DINNER booking.');
+assert.equal(first.rec.callbackTaskId, undefined);
+first.grok.callerTextCurrent = false;
+await confirm(first);
+assert.equal(first.rec.callbackTaskId, undefined);
+assert.doesNotMatch(prompt(first), /table for two/);
+first.grok.callerTextCurrent = true;
+await confirm(first, 'I am calling about the DINNER booking.');
+first.rec.mode = initialMode;
+first.rec.decision.provider = initialProvider;
 assert.equal(first.rec.callbackTaskId, origin.id);
 assert.match(prompt(first), /Move the reservation.*Only Friday between six and seven.*table for two/);
 assert.doesNotMatch(JSON.stringify(first.sent), /outbound only|other private details/);

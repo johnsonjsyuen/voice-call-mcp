@@ -63,13 +63,13 @@ function buildServer(calls: CallManager, ari: Ari, disconnected: AbortSignal, al
   const handoffDescriptions = {
     warm: `"warm" briefs ${config.ownerName} privately, connects them and leaves.`,
     cold: '"cold" connects them as soon as they answer, with no brief.',
-    monitored: '"monitored" gives a private brief and then stays silent on the line, transcribing.',
+    monitored: '"monitored" gives a private brief and then uses local transcription when available.',
   };
   const allowedHandoffs = config.handoffAllowedModes.map(mode => handoffDescriptions[mode]).join(' ');
   const humanHandoffs = config.handoffAllowedModes.filter(mode => mode !== 'monitored');
 
   const outboundSchema = {
-      call_mode: z.enum(['conversation','playback','listen']).optional().describe('Default conversation. Playback plays one approved clip without a voice session. Listen transcribes without replies and permits explicit local say and cold transfer.'),
+      call_mode: z.enum(['conversation','playback','listen']).optional().describe('Default conversation. Playback plays one approved clip without a voice session. Live listen uses local Cohere without replies and permits explicit local say and cold transfer.'),
       recording_id: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/).optional().describe('Approved local recording ID for playback or listen. Omit the .ulaw extension.'),
       announcement: z.string().trim().min(1).max(1000).optional().describe('Literal approved text rendered by local Kokoro instead of recording_id. Playback requires one of these two sources.'),
       after_playback: z.enum(['hangup','cold']).optional().describe('Playback only. Hang up by default or transfer directly to the owner with approval.'),
@@ -111,7 +111,7 @@ function buildServer(calls: CallManager, ari: Ari, disconnected: AbortSignal, al
   };
   if (allowed('calls:place') && allowed('system:read')) s.registerTool('preflight_call', {
     title:'Check outbound call readiness',
-    description:'Check a preview_call plan against gateway availability, duration limits, transcription, exact speech and cold transfer. Probes local Kokoro with a fixed test phrase. No dial, reservation or external provider check. Check every candidate and obtain separate approval before make_call.',
+    description:'Check a preview_call plan against gateway availability, duration limits, transcription, exact speech and cold transfer. Checks local Cohere readiness when applicable and probes Kokoro with a fixed test phrase. No dial, reservation or external provider check. Check every candidate and obtain separate approval before make_call.',
     inputSchema:outboundSchema,
   }, wrap((a:any,signal)=>preflightCall(calls,ari,android,outboundRequest(a),
     {control:allowed('calls:control'),transcript:readTranscript},signal ? AbortSignal.any([signal,disconnected]) : disconnected)));
@@ -167,15 +167,16 @@ function buildServer(calls: CallManager, ari: Ari, disconnected: AbortSignal, al
 
   if (allowed('calls:transcript')) s.registerTool('get_call_transcript', {
     title: 'Get call transcript',
-    description: 'Read a snapshot or wait for matching entries on one call. For spoken menu prompts use roles=["caller"] and timeout_s. Pass next_index as since_index even on timeout (it counts all roles). Stop on terminal status. General call events do not carry transcript entries.',
+    description: 'Read a snapshot or wait for matching entries on one call. For spoken menu prompts use roles=["caller"] and timeout_s. Pass next_index as since_index even on timeout (it counts all roles). For provisional listen-mode text, start with since_partial_seq=0 and pass next_partial_seq on each poll. Replace the prior partial with the returned partial snapshot, or discard it when null. Partial wording may change. Stop on terminal status. General call events do not carry transcript entries.',
     inputSchema: {
       call_id: z.string(),
       since_index: z.number().int().optional().describe('Only entries from this index on. Defaults to 0.'),
+      since_partial_seq: z.number().int().nonnegative().optional().describe('Opt in to listen-mode partial updates. Start at 0, then use next_partial_seq.'),
       roles: z.array(z.enum(['assistant','caller','operator','system','dtmf_in','dtmf_out','event'])).min(1).optional(),
       timeout_s: z.number().nonnegative().optional().describe(`Seconds to wait for a match or call end. Default 0 (snapshot), max ${eventWait}. On expiry timed_out=true.`),
     },
   }, wrap((a: any, signal) => calls.readTranscript(a.call_id, {
-    sinceIndex: a.since_index, roles: a.roles, timeoutMs: a.timeout_s ? toMs(a.timeout_s) : 0,
+    sinceIndex: a.since_index, sincePartialSeq: a.since_partial_seq, roles: a.roles, timeoutMs: a.timeout_s ? toMs(a.timeout_s) : 0,
     signal: signal ? AbortSignal.any([disconnected, signal]) : disconnected,
   })));
 

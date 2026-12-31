@@ -78,6 +78,8 @@ jobs:
         run: python3 scripts/ci-scope.py "$BASE" | tee -a "$GITHUB_OUTPUT"
       - name: Check bridge updater with synthetic fixtures
         run: python3 scripts/test-update.py
+      - name: Check local speech request scheduling
+        run: python3 -B scripts/test-cohere-asr.py
       - name: Check Pages links after a repository or branch rename
         if: steps.scope.outputs.pages != 'false'
         run: |

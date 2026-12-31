@@ -150,6 +150,7 @@ export interface Runtime {
   outboundAnswer?: OutboundAnswer;
   humanHandoffCallbackNumber?: string;
   listenTurn?: { itemId?: string; eligible: boolean };
+  partialTranscript?: { seq: number; entry: { item_id: string; text: string } | null };
   humanWait?: {
     timer?: NodeJS.Timeout;
     active: () => boolean;
@@ -163,6 +164,7 @@ export interface Runtime {
   bridgeId?: string;
   media?: MediaConn;
   grok?: VoiceSession;
+  monitor?: import('./local-asr.ts').LocalAsr;
   timers: NodeJS.Timeout[];
   play: { itemId?: string; startedAt?: number; sentBytes: number; buffering: boolean; playing: boolean };
   interrupted: Set<string>;

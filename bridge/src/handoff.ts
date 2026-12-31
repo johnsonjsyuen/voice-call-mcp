@@ -4,6 +4,7 @@ import type { CallStore } from './call-store.ts';
 import { BUSY_CAUSES, NOANSWER_CAUSES, type CallEvent, type Runtime, type HandoffInfo, type HandoffState } from './call-types.ts';
 import { assertHandoffModeAllowed, config, log, transfersEnabled, type HandoffMode } from './config.ts';
 import { fireHandoffUnansweredWebhook, formatOwnerTime } from './operator.ts';
+import { LocalAsr } from './local-asr.ts';
 import { maintenanceLocked } from './maintenance.ts';
 
 const nowIso = () => new Date().toISOString();
@@ -33,7 +34,7 @@ export class Handoffs {
   // is originated into Stasis and joins the agent in the main bridge. warm/monitored: the agent briefs them, then the
   // remote party is moved back in. cold: moved back in as soon as they answer. warm/cold: the agent's media leg and
   // realtime session are then dropped. monitored: her media leg is muted at Asterisk (direction=in) and her
-  // output is discarded/cancelled in the bridge, but she keeps receiving audio for the transcript.
+  // live session closes before local recognition takes over.
   checkHandoff(rt: Runtime, p: { mode?: HandoffMode; by?: 'agent' | 'operator'; humanAnswer?: boolean } = {}): Exclude<HandoffMode, 'off'> {
     if (maintenanceLocked()) throw new Error('Bridge is paused for an update.');
     if (!transfersEnabled()) throw new Error('Transfers are disabled by HANDOFF_ALLOWED_MODES.');
@@ -194,6 +195,7 @@ export class Handoffs {
     // The owner joins the media bridge before the caller reconnects. Stop
     // transcription now so no private audio reaches the provider during setup.
     h.transcriptionPaused = rec.callMode === 'listen';
+    if (h.transcriptionPaused) this.host.records.setPartialTranscript(rt, null);
     h.humanAnswer = p.humanAnswer;
     rec.handoff = { mode, state: 'ringing', requestedBy: p.by, target: config.handoffTarget, brief: p.brief || undefined, requestedAt: nowIso() };
     this.host.records.addTranscript(rt, 'event', `Handoff (${mode}) to ${config.ownerName} requested by ${p.by === 'agent' ? config.agentName : 'the operator'}${p.brief ? `: ${p.brief}` : ''}`);
@@ -368,8 +370,21 @@ export class Handoffs {
       void playChannelTone(this.host.ari, h.ownerChannelId, 'connect').catch(() => log('calls', `${rt.rec.id} handoff tone unavailable`));
     }
     if (info.mode === 'monitored') {
-      this.host.operatorMessage(rt, `${config.ownerName} is now talking to the other person. You are a silent monitor: say nothing at all and call no tools, whatever is said, until the call ends.`);
-      this.host.records.addTranscript(rt, 'event', `Connected ${config.ownerName} with the other party; ${config.agentName} monitoring silently (from here "caller" lines are both parties)`);
+      if (rt.rec.mode==='live') {
+        const monitor = rt.monitor = new LocalAsr();
+        rt.grok?.close();
+        monitor.on('event',event=>{
+          if (!rt.ended && !rt.aiDetached && event.type==='conversation.item.input_audio_transcription.completed')
+            this.host.records.addTranscript(rt,'caller',event.transcript);
+        });
+        const unavailable = () => this.detachAi(rt,'Local monitoring unavailable. The call continues without transcription.');
+        monitor.once('close',()=>void unavailable());
+        try { await monitor.connect(); } catch { return unavailable(); }
+        if (rt.ended || rt.aiDetached) return;
+      } else {
+        this.host.operatorMessage(rt, 'Monitor silently without using tools.');
+      }
+      this.host.records.addTranscript(rt, 'event', 'Monitoring connected call. Caller lines include both parties.');
       rt.timers.push(setTimeout(() => void this.detachAi(rt, 'Monitoring time limit reached; call continues without the AI'), config.handoffMonitorMaxSec * 1000));
     } else {
       await this.detachAi(rt, `Connected ${config.ownerName} with the other party; ${config.agentName} left the call`);
@@ -384,6 +399,7 @@ export class Handoffs {
     rt.muted = true;
     if (rt.rec.handoff?.mode === 'monitored') rt.rec.handoff.monitoringEndedAt = nowIso();
     this.host.records.addTranscript(rt, 'event', note);
+    rt.monitor?.close();
     rt.grok?.close();
     rt.media?.close();
     if (rt.mediaChannelId) await this.host.ari.hangup(rt.mediaChannelId).catch(() => undefined);

@@ -1,4 +1,6 @@
+import { log } from './config.ts';
 import { GrokSession } from './grok.ts';
+import { asrPort, LocalAsr } from './local-asr.ts';
 
 type Message = Record<string, any>;
 
@@ -8,13 +10,55 @@ export class OpenAISession extends GrokSession {
   private ready = false;
   private waiting: Message[] = [];
   private timer?: NodeJS.Timeout;
+  private readonly live:boolean;
+  private asr?:LocalAsr;
+  private latestTurn?:string;
+  private transcribedTurn?:string;
 
-  constructor(label:string) {
+  get callerTextCurrent() {
+    return !!this.asr?.open && !!this.latestTurn && this.transcribedTurn===this.latestTurn;
+  }
+
+  constructor(label:string,live=false) {
     super(label);
-    this.once('close', () => { clearTimeout(this.timer); this.waiting = []; });
+    this.live=live;
+    this.once('close', () => {
+      clearTimeout(this.timer);
+      this.waiting = [];
+      this.asr?.close();
+    });
+  }
+
+  override async connect(url:string,apiKey:string) {
+    await super.connect(url,apiKey);
+    if (!this.live || !this.open || !asrPort()) return;
+    const asr=this.asr=new LocalAsr();
+    // Realtime owns turn-taking. Only completed caller text goes to the
+    // bridge, never back to the agent or to the interruption handler.
+    asr.on('event',(event:Message)=>{
+      if (!this.open) return;
+      if (event.type==='input_audio_buffer.speech_started') this.latestTurn=event.item_id;
+      if (event.type==='conversation.item.input_audio_transcription.completed') {
+        this.transcribedTurn=event.item_id;
+        super.receive(event);
+      }
+    });
+    const unavailable=()=>{
+      if (this.asr!==asr) return;
+      this.asr=undefined;
+      log('openai','Local caller transcription unavailable. Continuing voice conversation.');
+    };
+    asr.once('close',code=>{ if (code!==1000) unavailable(); });
+    await asr.connect().catch(unavailable);
+  }
+
+  override close() {
+    this.asr?.close();
+    super.close();
   }
 
   override appendAudio(buf:Buffer) {
+    if (this.open) this.asr?.appendAudio(buf);
     if (this.ready) super.appendAudio(buf);
     else if (this.open) this.waiting.push({type:'input_audio_buffer.append',audio:buf.toString('base64')});
   }
@@ -27,7 +71,6 @@ export class OpenAISession extends GrokSession {
       return;
     }
     const {instructions,tools,audio,voice} = event.session;
-    const hint = audio.input.transcription.language_hint?.split('-')[0].toLowerCase();
     if (!this.ready && !this.timer) this.timer = setTimeout(()=>this.close(),10000);
     super.send({type:'session.update',session:{
       type:'realtime',instructions,output_modalities:['audio'],
@@ -35,7 +78,6 @@ export class OpenAISession extends GrokSession {
       audio:{
         input:{
           format:audio.input.format,
-          transcription:{model:'gpt-transcribe',language:/^[a-z]{2}$/.test(hint) ? hint : undefined},
           turn_detection:{type:'server_vad',create_response:!event.session.listenOnly,interrupt_response:!event.session.listenOnly},
         },
         output:{format:audio.output.format,voice:this.ready ? undefined : voice},
@@ -44,6 +86,7 @@ export class OpenAISession extends GrokSession {
   }
 
   protected override receive(event:Message) {
+    if (this.live && event.type==='conversation.item.input_audio_transcription.completed') return;
     if (event.type==='session.updated' && !this.ready) {
       clearTimeout(this.timer);
       this.ready = true;

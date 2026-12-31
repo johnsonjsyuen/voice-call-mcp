@@ -3,6 +3,8 @@ import type { Ari } from './ari.ts';
 import type { CallManager } from './calls.ts';
 import { config, transfersEnabled } from './config.ts';
 import { getLineHealth } from './line-health.ts';
+import { probeAsr } from './local-asr.ts';
+import { agentConfigured } from './voice-provider.ts';
 import { resolveSpeech } from './profiles.ts';
 import { renderLine, rendererPort } from './scripted.ts';
 
@@ -25,7 +27,7 @@ type Request = Parameters<CallManager['previewCall']>[0];
 function configured(gateway:string|undefined, profileId:string|undefined) {
   try {
     const voice = resolveSpeech(gateway,profileId) ?? config;
-    return voice.mode==='mock' || !!(voice.voiceProvider==='openai' ? voice.openaiKey : voice.xaiKey);
+    return agentConfigured(voice);
   } catch { return false; }
 }
 
@@ -37,28 +39,33 @@ export async function preflightCall(calls:CallManager, ari:Ari, android:AndroidG
   const cold = access.control && transfersEnabled() && config.handoffAllowedModes.includes('cold')
     && !input.calleeIsOwner && input.destination.trim()!==config.handoffTarget
     && (!playback || plan.after_playback==='cold');
-  const candidates = plan.candidates.map(({selected,gateway,maxDurationSec,requiresKokoro})=>{
+  const candidates = plan.candidates.map(({selected,gateway,maxDurationSec,requiresKokoro,requiresAsr})=>{
     const {line,provider,mode} = selected;
-    const voice = !playback && configured(gateway,input.profileId);
+    const voice = !playback && (!conversation || configured(gateway,input.profileId));
     const local = !conversation || provider==='openai';
-    return {gateway,line,provider,mode,voice,local,requiresKokoro,maxDurationSec};
+    const localTranscript = requiresAsr || (conversation && mode==='live' && provider==='openai');
+    return {gateway,line,provider,mode,voice,local,requiresKokoro,requiresAsr,localTranscript,maxDurationSec};
   });
-  const [health,kokoro] = await Promise.all([getLineHealth(ari,calls,android),probeKokoro(signal)]);
+  const [health,kokoro,cohere] = await Promise.all([
+    getLineHealth(ari,calls,android),probeKokoro(signal),
+    candidates.some(c=>c.localTranscript) ? probeAsr(signal) : undefined,
+  ]);
   signal.throwIfAborted();
   return {
     stage:'preflight',call_mode:plan.call_mode,route:plan.route,line:plan.line,
-    pbx_connected:health.pbx_connected,capacity_available:calls.activeCount()<config.maxConcurrent,kokoro,
-    candidates:candidates.map(({gateway,line,provider,mode,voice,local,requiresKokoro,maxDurationSec})=>{
+    pbx_connected:health.pbx_connected,capacity_available:calls.activeCount()<config.maxConcurrent,kokoro,cohere,
+    candidates:candidates.map(({gateway,line,provider,mode,voice,local,requiresKokoro,requiresAsr,localTranscript,maxDurationSec})=>{
       const status = health.lines.find(item=>item.id===gateway);
       const reasons = status?.reasons.filter(reason=>reason!=='incoming_disabled') ?? [];
       if (!playback && !voice) reasons.push('voice_unavailable');
+      if (requiresAsr && cohere?.state!=='ready') reasons.push('cohere_unavailable');
       if (requiresKokoro && kokoro.state!=='ready') reasons.push('kokoro_unavailable');
       return {
         line,provider,mode,maximum_duration:maxDurationSec,reasons,
         outgoing:gateway ? status?.outgoing ?? 'unknown' : 'not_applicable',
-        transcription:voice && access.transcript,
+        transcription:voice && access.transcript && (!localTranscript || cohere?.state==='ready'),
         say:!voice || !access.control ? null : !local ? 'xai' : kokoro.state==='ready' ? 'kokoro' : null,
-        cold_transfer:cold,requires_kokoro:requiresKokoro,
+        cold_transfer:cold,requires_kokoro:requiresKokoro,requires_cohere:requiresAsr,
       };
     }),
   };

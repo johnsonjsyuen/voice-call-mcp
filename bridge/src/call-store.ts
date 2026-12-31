@@ -9,7 +9,7 @@ export class CallStore {
   private calls: Map<string, Runtime>;
   // Transcript data never enters the general event stream (calls:read).
   // Ring-first routes may move from a saved snapshot to a live session.
-  private transcriptWaiters = new Map<string, Set<(role?: Role) => void>>();
+  private transcriptWaiters = new Map<string, Set<(role?: Role, partial?: boolean) => void>>();
   private emitEvent: (event: Omit<CallEvent, 'seq' | 'at'>) => void;
 
   constructor(calls: Map<string, Runtime>,
@@ -33,23 +33,28 @@ export class CallStore {
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, Math.max(0, limit));
   }
 
-  async readTranscript(callId: string, options: { sinceIndex?: number; roles?: Role[]; timeoutMs?: number; signal?: AbortSignal } = {}) {
+  async readTranscript(callId: string, options: {
+    sinceIndex?: number; roles?: Role[]; timeoutMs?: number; signal?: AbortSignal; sincePartialSeq?: number;
+  } = {}) {
     let record = this.get(callId);
     if (!record) throw new Error(`Unknown call ${callId}`);
-    const { sinceIndex = 0, roles, timeoutMs = 0, signal } = options;
+    const { sinceIndex = 0, roles, timeoutMs = 0, signal, sincePartialSeq } = options;
     signal?.throwIfAborted();
     let { transcript } = record;
     // Preserve snapshot reads from the end, anchoring negative offsets before waiting.
     const from = sinceIndex < 0 ? Math.max(0, transcript.length + sinceIndex) : sinceIndex;
     const matches = (role: Role) => !roles || roles.includes(role);
+    const includesPartial = sincePartialSeq !== undefined && record.callMode === 'listen' && matches('caller');
+    const partial = () => this.calls.get(callId)?.partialTranscript;
     const entries = () => {
       const slice = transcript.slice(from);
       return roles ? slice.filter(entry => matches(entry.role)) : slice;
     };
     let rows = entries();
     let timedOut = false;
-    if (timeoutMs > 0 && !rows.length && from <= transcript.length && !TERMINAL.includes(record.status)) {
-      const waiters = this.transcriptWaiters.get(callId) ?? new Set<(role?: Role) => void>();
+    const partialChanged = includesPartial && (partial()?.seq ?? 0) !== sincePartialSeq;
+    if (timeoutMs > 0 && !rows.length && !partialChanged && from <= transcript.length && !TERMINAL.includes(record.status)) {
+      const waiters = this.transcriptWaiters.get(callId) ?? new Set<(role?: Role, partial?: boolean) => void>();
       this.transcriptWaiters.set(callId, waiters);
       timedOut = await new Promise<boolean>(resolve => {
         const finish = (expired: boolean) => {
@@ -60,7 +65,9 @@ export class CallStore {
           resolve(expired);
         };
         const abort = () => finish(false);
-        const wake = (role?: Role) => { if (!role || matches(role)) finish(false); };
+        const wake = (role?: Role, isPartial?: boolean) => {
+          if ((!isPartial || includesPartial) && (!role || matches(role))) finish(false);
+        };
         const timer = setTimeout(() => finish(true), timeoutMs);
         waiters.add(wake);
         signal?.addEventListener('abort', abort, { once: true });
@@ -71,7 +78,21 @@ export class CallStore {
       transcript = record.transcript;
       rows = entries();
     }
-    return { call_id: callId, status: record.status, next_index: transcript.length, entries: rows, timed_out: timedOut };
+    const snapshot = includesPartial ? partial() : undefined;
+    return {
+      call_id: callId, status: record.status, next_index: transcript.length, entries: rows, timed_out: timedOut,
+      ...(includesPartial ? {
+        next_partial_seq: snapshot?.seq ?? 0,
+        partial: TERMINAL.includes(record.status) ? null : snapshot?.entry ?? null,
+      } : {}),
+    };
+  }
+
+  setPartialTranscript(rt: Runtime, entry: NonNullable<Runtime['partialTranscript']>['entry']): void {
+    const previous = rt.partialTranscript;
+    if (previous?.entry?.item_id === entry?.item_id && previous?.entry?.text === entry?.text) return;
+    rt.partialTranscript = { seq: (previous?.seq ?? 0) + 1, entry };
+    this.transcriptWaiters.get(rt.rec.id)?.forEach(wake => wake('caller', true));
   }
 
   addTranscript(rt: Runtime, role: Role, text: string): void {
@@ -87,7 +108,7 @@ export class CallStore {
       rt.rec.aiSeconds = (rt.grok?.seconds() ?? 0) + (rt.outboundAnswer?.seconds() ?? 0);
       rt.rec.textItems = (rt.grok?.textItems ?? 0) + (rt.outboundAnswer?.textItems() ?? 0);
     }
-    const openai = rt.rec.callMode !== 'playback' && (rt.speech ?? config).voiceProvider==='openai';
+    const openai = rt.rec.decision?.provider==='openai';
     rt.rec.estimatedCostUsd = openai ? null : (rt.rec.aiSeconds / 60) * rates.minute + rt.rec.textItems * rates.item;
     this.persist(rt.rec,rt.ended,openai ? undefined : rates);
     if (rt.lastStatus !== rt.rec.status) {

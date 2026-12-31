@@ -26,7 +26,7 @@ The tool descriptions the server sends are the authoritative reference; this pag
 | `list_callbacks` | none | Numbers, task IDs, claim and status. Times are Unix milliseconds. Excludes private task details |
 | `close_callback` | `task_id`, `status` | With owner approval, mark a task `completed` or `cancelled`. Stops any active AI session using its details |
 | `get_call_status` | `call_id` | Status (`queued`, `ringing`, `answered`, `completed`, `failed`, `busy`, `no_answer`, `rejected`), timings, `end_reason`, handoff state |
-| `get_call_transcript` | `call_id`, optional `since_index`, `roles`, `timeout_s` | Read a snapshot or [wait for a matching entry](#transcript-waits) |
+| `get_call_transcript` | `call_id`, optional `since_index`, `since_partial_seq`, `roles`, `timeout_s` | Read or [wait for transcripts](#transcript-waits) |
 | `update_call_context` | `call_id`, optional `instructions`, `additional_context`, `language`, `greeting_id`, `mode` (`session`, `inject`, `both`), `respond_now` | Steers an active call |
 | `handoff_call` | `call_id`, optional `mode`, `brief` | Puts an answered call through to the owner now. The call's mode is used if omitted and allowed. Available when at least one [handoff mode is allowed](handoff.md#handoff-permissions) |
 | `say` | `call_id`, `text`, optional `interrupt`, `interruptible` | Makes the voice agent speak exactly `text` (see below) |
@@ -59,7 +59,7 @@ separate approval. The dashboard’s outgoing routing page previews a destinatio
 
 For ended outbound calls, `get_call_status` (`calls:read`) and dashboard history show the setup receipt.
 `setup_receipt.selected` captures dial-time choices. `sessionSubmitted` appears only when the bridge sent
-the initial conversation or listening configuration. Playback leaves this field empty. `sessionUpdateObserved` records a session update event.
+a conversation or mock listening configuration. Live listen and playback show `provider: "local"` and leave this field empty. `sessionUpdateObserved` records a session update event.
 Neither proves disclosure playback or provider-side model resolution. The receipt follows call history
 retention. Existing call content and transcript permissions still apply separately.
 
@@ -79,13 +79,18 @@ The bridge selects the actual line at dial time. Each candidate includes the fol
 | `line`, `provider`, `mode` | Selected gateway or internal route, voice provider and live or mock mode |
 | `outgoing`, `reasons` | [Line readiness](#line-readiness). Internal extensions have no gateway and report `not_applicable` |
 | `maximum_duration` | Effective seconds after applying the requested duration, defaults and caps. Zero means unlimited |
-| `transcription` | This client can read transcripts and a voice session is configured. Playback has none |
+| `transcription` | This client can read caller transcripts and the recognition service is available. Playback has none |
 | `say` | `kokoro` or `xai` when the client can request exact speech, otherwise null. Wait for openings and automatic screening to finish |
 | `cold_transfer` | Client and policy allow a manual cold transfer. For playback this checks `after_playback: "cold"` instead |
+| `requires_cohere` | Local ASR must pass a loopback health check before dialling |
 | `requires_kokoro` | This setup needs local rendering even without a manual `say` |
 
 Check `reasons` for `voice_unavailable` (missing account credentials) and `kokoro_unavailable`
 (required local speech failed) even if the gateway is ready.
+
+When applicable, `cohere` reports local recognition status and health check latency.
+A required recogniser that fails the check adds `cohere_unavailable`. OpenAI conversation
+without screening can proceed without caller transcripts. See [offline speech](local-speech.md).
 
 The top-level `kokoro` reports `state` and measured `latency_ms`. Only a fixed synthetic line goes
 to the configured loopback renderer. `not_configured` skips the probe and returns null latency.
@@ -103,13 +108,13 @@ a loopback renderer to verify routing, cold transfer eligibility and exact speec
 
 Use the same `call_mode` in `preview_call` and `make_call`. The separate `mode` field still identifies
 the configured live or mock provider. Obtain approval for the destination, message and any transfer
-before setting `confirm: true`. Inbound calls are unchanged.
+before setting `confirm: true`.
 
 | `call_mode` | What happens on answer | When the recipient speaks |
 |---|---|---|
 | `conversation` (default) | Starts the configured interactive agent | The agent can reply and use its tools |
 | `playback` | Plays one approved announcement, then hangs up or transfers | The bridge ignores speech and opens no realtime session |
-| `listen` | Opens a transcription session with an optional announcement | The bridge records caller transcripts, discards generated audio and ignores model tool calls |
+| `listen` | Uses local recognition with an optional announcement | The bridge records caller transcripts without an agent |
 
 For a recorded announcement followed by a direct transfer, preview this synthetic example with an
 allowed test extension and a locally installed recording.
@@ -138,10 +143,11 @@ allowed test extension and a locally installed recording.
   This confirms media delivery to Asterisk, not who answered or whether they heard it. A voicemail
   system or automated menu can answer. An unanswered transfer ends the call. Configured hold audio
   and connection tones still apply.
-- Listen starts sending audio to the provider after any disclosure. Provider charges can apply.
+- Live listen requires [local Cohere](local-speech.md#local-companions). Recognition starts after any disclosure.
   Read `get_call_transcript` with `calls:transcript`. With `calls:control`, use `send_dtmf`, `say` (local Kokoro),
   `handoff_call` with `mode: "cold"`, or `hang_up`. Transcription pauses before transfer and resumes only after the caller returns from a missed
-  transfer. At hangup the bridge waits up to 1.5 seconds for the last transcript. The
+  transfer. At hangup the bridge waits up to five seconds for final local transcripts
+  on live listen calls and 1.5 seconds in mock mode. The
   separate `listen_call` tool invites the owner onto an interactive call.
 - Playback and listen keep the duration limit. Caller speech cannot interrupt local announcements.
   They skip automatic greetings and agent prompts. Omit callbacks, agent handoffs, `handoff_on_human`, `menu_choices`,
@@ -233,10 +239,19 @@ The [general event stream](#operator-questions) does not carry these entries.
   This cursor counts **all** entries, including skipped roles. Keep a separate cursor per call and filter.
 - Omit `timeout_s` or use zero for a snapshot. Positive waits use the same limits as
   [operator waits](#operator-questions). Keep the wait shorter than the client's request timeout.
-- If `timed_out` is true, no matching entry arrived. Check `status` and keep supervising the call.
+- If `timed_out` is true, no matching entry or requested provisional update arrived. Check `status` and keep supervising the call.
   A terminal status ends the wait even with no matches. Process any final entries and stop.
 - An unknown call or invalid filter returns an error. Check the ID and filter before retrying the read.
   Disconnecting or revoking access cancels an outstanding wait. Resume from the last cursor only with valid access.
+
+For live listen, pass `since_partial_seq: 0` on the first read to include
+provisional caller text. Pass back `next_partial_seq` independently of
+`next_index`. Long polls also wake when the provisional text changes or
+clears, if the role filter includes caller speech. Replace the previous
+provisional text with `partial.text` for its `item_id`, or clear it when
+`partial` is null. Process final entries using the regular transcript
+cursor. Provisional words and digits can change. Use them only when the
+menu option is unambiguous, and check the next prompt for acceptance.
 
 [Synthetic checks](../bridge/test/transcript-check.ts) cover snapshots, filtered cursors, simultaneous readers,
 call isolation, timeout and terminal status, plus MCP validation, access limits and cancellation.

@@ -29,7 +29,8 @@ import { MediaConn } from './media.ts';
 import { resolveSpeech, type Speech } from './profiles.ts';
 import { loadRecording } from './recording.ts';
 import { playScript, rendererPort } from './scripted.ts';
-import { voiceProvider } from './voice-provider.ts';
+import { asrPort, probeAsr } from './local-asr.ts';
+import { agentConfigured, voiceProvider } from './voice-provider.ts';
 import { readOperatorRules, webhookFor, webhookWants, fireCallWebhook, fireVoicemailWebhook, fireCallEndedWebhook, formatOwnerTime, type CallContextPayload } from './operator.ts';
 import { lookupCaller, callerSection, maskNumber, type CallerInfo } from './callers.ts';
 import { database, readDocument, saveDocument } from './store.ts';
@@ -383,18 +384,24 @@ export class CallManager extends EventEmitter {
   }
 
   private outboundSetup(p:MakeCallRequest, dest:string, gateway?:string, limits?:Gateway['limits'], stage:'dial'|'plan'|'preflight'='dial') {
-    const speech = resolveSpeech(gateway,p.profileId,stage !== 'dial' || p.callMode === 'playback');
+    const quiet = p.callMode === 'playback' || p.callMode === 'listen';
+    const speech = resolveSpeech(gateway,p.profileId,stage !== 'dial' || quiet);
     if (speech?.profile.agentId && speech.profile.agentId!==p.agentId) throw new Error('This client cannot place calls as that assistant.');
     const voice = speech ?? config;
     const language = p.language === undefined ? voice.languages.defaults.outbound : voice.languages.check(p.language);
-    const quiet = p.callMode === 'playback' || p.callMode === 'listen';
+    const screening = !!(p.handoffOnHuman || p.outboundVoicemail);
+    const requiresAsr = voice.mode==='live' && (p.callMode==='listen' || screening);
+    if (stage==='dial' && !quiet && !agentConfigured(voice))
+      throw Error('Add the selected agent API key before starting a live conversation.');
+    if (requiresAsr && stage!=='preflight' && !asrPort()) throw Error('Configure local Cohere ASR with COHERE_PORT.');
     // Report a missing renderer as a capability gap in preflight only.
     const requiresKokoro = quiet ? !!p.announcement || voice.disclosureGreeting :
-      voice.voiceProvider === 'openai' && (voice.disclosureGreeting || !!voice.greetings.length || !!p.outboundVoicemail);
+      (voice.voiceProvider === 'openai' && (voice.disclosureGreeting || !!voice.greetings.length || !!p.outboundVoicemail)) ||
+      (voice.mode==='live' && (!!p.outboundVoicemail || (screening && voice.disclosureGreeting)));
     if (requiresKokoro && stage !== 'preflight' && !rendererPort())
       throw new Error(quiet ? 'Configure local Kokoro for text announcements and enabled disclosures.' :
-        'Configure local Kokoro for OpenAI scripted disclosure, saved greetings or outbound voicemail.');
-    if ((quiet || voice.voiceProvider==='openai') && voice.disclosureGreeting && !voice.disclosure.trim())
+        'Configure local Kokoro for scripted disclosure, saved greetings or outbound voicemail.');
+    if ((quiet || requiresAsr || voice.voiceProvider==='openai') && voice.disclosureGreeting && !voice.disclosure.trim())
       throw new Error('Enter an outbound disclosure before dialling.');
     const voicemail = p.outboundVoicemail && approveOutboundMessage(p.outboundVoicemail, gateway);
     const contact = findContact(dest);
@@ -402,7 +409,7 @@ export class CallManager extends EventEmitter {
       limits?.maxSeconds, config.maxCallSeconds);
     const greetings = !quiet && !!greetingChoices(voice.greetings,'outbound',language,p.greetingId).length;
     const selected = describeSetup(gateway,voice,p,this.guidance(speech),contact,greetings);
-    return { selected, speech, language, voicemail, contact, maxDurationSec, requiresKokoro };
+    return { selected, speech, language, voicemail, contact, maxDurationSec, requiresKokoro, requiresAsr };
   }
 
   private guidance(speech?:Speech) {
@@ -427,8 +434,8 @@ export class CallManager extends EventEmitter {
       // Validate every possible assistant, including its client assignment.
       // Never probe or reserve a line. A dynamic route may change at dial time.
       const candidates = lines.map(line=>{
-        const {selected,maxDurationSec,requiresKokoro} = this.outboundSetup(p,dest,line?.id,line?.limits,stage);
-        return {selected,maxDurationSec,requiresKokoro,gateway:line?.id};
+        const {selected,maxDurationSec,requiresKokoro,requiresAsr} = this.outboundSetup(p,dest,line?.id,line?.limits,stage);
+        return {selected,maxDurationSec,requiresKokoro,requiresAsr,gateway:line?.id};
       });
       if (p.recordingId !== undefined) loadRecording(p.recordingId);
       return { stage, call_mode:p.callMode ?? 'conversation', after_playback:p.callMode === 'playback' ? p.afterPlayback ?? 'hangup' : undefined, route:internal ? 'internal' : config.gateways.mode,
@@ -443,6 +450,15 @@ export class CallManager extends EventEmitter {
     if (this.stopping) throw new Error('Bridge is shutting down');
     if (p.confirm !== true) throw new Error(`Not dialled: set confirm=true only after ${config.ownerName} has approved this specific call.`);
     const {dest,humanMode,handoffMode,internal} = this.outboundInputs(p);
+    // Probe before line selection so capacity and policy are still checked immediately before origination.
+    let asrReady = false;
+    if (asrPort() && (p.callMode==='listen' || p.handoffOnHuman || p.outboundVoicemail)) {
+      const plan = this.outboundPlan(p,'preflight');
+      if (plan.candidates.some(c=>c.requiresAsr)) {
+        asrReady = (await probeAsr(AbortSignal.timeout(3000))).state==='ready';
+        if (this.stopping || maintenanceLocked()) throw Error('Bridge unavailable.');
+      }
+    }
     let endpoint: string;
     let gateway: GatewayId | undefined;
     let limits: Gateway['limits'];
@@ -474,7 +490,8 @@ export class CallManager extends EventEmitter {
     if (this.activeCount() >= config.maxConcurrent) throw new Error(`Too many active calls (limit ${config.maxConcurrent}).`);
     if (!this.ari.connected) throw new Error('Asterisk ARI is not connected.');
 
-    const {selected,speech,language,voicemail,contact,maxDurationSec} = this.outboundSetup(p,dest,gateway,limits);
+    const {selected,speech,language,voicemail,contact,maxDurationSec,requiresAsr} = this.outboundSetup(p,dest,gateway,limits);
+    if (requiresAsr && !asrReady) throw Error('Local Cohere ASR unavailable. Check COHERE_PORT.');
     const announcement = p.recordingId !== undefined ? loadRecording(p.recordingId) : p.announcement?.trim();
     const rt = this.newRuntime({
       callMode:p.callMode ?? 'conversation', afterPlayback:p.callMode === 'playback' ? p.afterPlayback ?? 'hangup' : undefined,
@@ -537,7 +554,7 @@ export class CallManager extends EventEmitter {
     }
     try {
       const voice = rt.speech ?? config;
-      if (voice.voiceProvider==='openai' && voice.disclosureGreeting && !rt.disclosed) {
+      if ((voice.mode==='live' || voice.voiceProvider==='openai') && voice.disclosureGreeting && !rt.disclosed) {
         if (!await this.localOpening(rt,voice.disclosure,false)) return;
         rt.disclosed = true;
         if (rt.outboundAnswer?.detector.kind!=='human') { rt.outboundAnswer?.resumeScreening(); return; }
@@ -585,6 +602,7 @@ export class CallManager extends EventEmitter {
     rt.aiDetached = true;
     rt.muted = true;
     rt.media?.flush();
+    rt.monitor?.close();
     rt.grok?.close();
     if (rt.rec.handoff?.state === 'connected') return;
     rt.rec.endReason = reason;
@@ -594,7 +612,10 @@ export class CallManager extends EventEmitter {
   private confirmCallback(rt: Runtime): Record<string, unknown> {
     if (!rt.expectedCallback || rt.ended || rt.ending || rt.muted || rt.aiDetached || rt.callbackPack ||
         rt.rec.status !== 'answered') return { error: 'Unavailable' };
-    const task = claimCallback(rt.rec);
+    // The agent can request confirmation before the local recogniser finishes.
+    // Never use a previous caller turn while the current one is pending or failed.
+    const local = rt.rec.mode==='live' && rt.rec.decision?.provider==='openai';
+    const task = !local || rt.grok?.callerTextCurrent ? claimCallback(rt.rec) : undefined;
     if (!task) return { status: 'unconfirmed', instruction: 'Ask neutrally what this concerns. Never supply clues. If unclear, take a message.' };
     rt.rec.callbackTaskId = task.id;
     rt.callbackPack = task.pack;
@@ -787,7 +808,7 @@ export class CallManager extends EventEmitter {
       text_inputs: r.textItems,
       gateway: r.gateway, gateway_reason: r.gatewayReason, carrier: carrierEstimate(r),
       estimated_cost_usd: r.estimatedCostUsd == null ? null : Number(r.estimatedCostUsd.toFixed(4)),
-      cost_basis: r.callMode === 'playback' ? 'No voice session. Carrier charges may apply.' : r.decision?.provider==='openai' ? (r.mode==='mock' ? 'Mock, not billed' : 'OpenAI usage billed by tokens. Estimate unavailable.') : `${r.mode === 'mock' ? 'MOCK session, not billed. ' : ''}$${config.costPerMinute}/min of realtime session + $${config.costPerTextItem} per text input`,
+      cost_basis: r.decision?.provider==='local' ? 'Local speech only. Carrier charges may apply.' : r.decision?.provider==='openai' ? (r.mode==='mock' ? 'Mock, not billed' : 'OpenAI usage billed by tokens. Estimate unavailable.') : `${r.mode === 'mock' ? 'MOCK session, not billed. ' : ''}$${config.costPerMinute}/min of realtime session + $${config.costPerTextItem} per text input`,
       barge_ins: r.bargeIns,
       session_context: r.sessionContext,
       handoff_mode: r.handoffMode, handoff: r.handoff,
@@ -819,6 +840,10 @@ export class CallManager extends EventEmitter {
   }
 
   private newRecord(p:NewCall,speech?:Speech,continuation?:CallRecord): CallRecord {
+    const selected = p.setupReceipt?.selected;
+    if (p.decision && (selected?.provider==='local' || (p.voicemail && (speech ?? config).mode==='live'))) {
+      p.decision = {...p.decision,provider:'local',model:selected?.model ?? 'cohere',voice:'local'};
+    }
     const id = continuation?.id ?? `call_${new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14)}_${crypto.randomBytes(3).toString('hex')}`;
     return {
       id, ...p, liveUpdates: [], mode: speech?.mode ?? config.mode, status:'queued',followUps:[],transcript:[],
@@ -1113,10 +1138,13 @@ export class CallManager extends EventEmitter {
       return;
     }
     let speech:Speech|undefined;
-    try { speech = pending?.speech ?? resolveSpeech(line?.id,profileId); }
+    try { speech = pending?.speech ?? resolveSpeech(line?.id,profileId,voicemail); }
     catch { return reject('assistant_unavailable'); }
     const voice = speech ?? config;
-    if (voice.voiceProvider==='openai' && voice.disclosureGreeting && !voice.inboundDisclosure.trim())
+    const localMailbox = voicemail && voice.mode==='live';
+    if (!voicemail && !agentConfigured(voice)) return reject('assistant_unavailable');
+    if (localMailbox && (!asrPort() || !rendererPort())) return reject('unsupported_voice_feature');
+    if ((localMailbox || voice.voiceProvider==='openai') && voice.disclosureGreeting && !voice.inboundDisclosure.trim())
       return reject('invalid_disclosure');
     if (voice.voiceProvider==='openai' && !rendererPort() && (voicemail || voice.disclosureGreeting || voice.greetings.length))
       return reject('unsupported_voice_feature');
@@ -1269,6 +1297,11 @@ export class CallManager extends EventEmitter {
       if (rt.media !== conn || rt.ended || rt.rec.endReason || (rt.rec.voicemail && !rt.voicemailListening)) return;
       if (rt.rec.callMode === 'playback' || (rt.rec.callMode === 'listen' && (!rt.disclosed || rt.handoff?.transcriptionPaused))) return;
       if (rt.rec.callMode !== 'listen' && rt.script && !rt.script.interruptible && !rt.outboundAnswer?.active) return;
+      // Stop sending media to the agent before the two people rejoin.
+      if (rt.rec.mode==='live' && (rt.handoff?.connecting || rt.rec.handoff?.state==='connected')) {
+        if (!rt.aiDetached) rt.monitor?.appendAudio(buf);
+        return;
+      }
       if (!rt.outboundAnswer?.audio(buf)) rt.grok?.appendAudio(buf);
     });
     conn.on('dtmf', (digit: string) => this.onDtmfIn(rt, digit));
@@ -1327,7 +1360,8 @@ export class CallManager extends EventEmitter {
     if (!rt.rec.voicemail && !listening) rt.baseTemplate = loadBaseTemplate();
     const voice = rt.speech ?? config;
     const live = voice.mode === 'live';
-    const provider = voiceProvider(voice);
+    const passive = listening || !!rt.rec.voicemail;
+    const provider = voiceProvider(voice,passive,listening);
     const connection = {voiceProvider:voice.voiceProvider, mode:voice.mode, model:voice.model};
     const grok = provider.create(rt.rec.id);
     rt.grok = grok;
@@ -1347,6 +1381,7 @@ export class CallManager extends EventEmitter {
         if (ev.type === 'session.updated' && rt.rec.setupReceipt?.sessionSubmitted)
           rt.rec.setupReceipt.sessionUpdateObserved = true;
         if (ev.type === 'input_audio_buffer.speech_started') {
+          this.records.setPartialTranscript(rt, null);
           rt.callerSpeaking = true;
           // Track turns even before arming. A transcript can arrive out of order
           // or after the operator has cancelled and approved a different wait.
@@ -1354,8 +1389,15 @@ export class CallManager extends EventEmitter {
           clearTimeout(rt.humanWait?.timer);
         }
         if (ev.type === 'input_audio_buffer.speech_stopped') {
+          this.records.setPartialTranscript(rt, null);
           rt.callerSpeaking = false;
           if (rt.listenTurn && ev.item_id) rt.listenTurn.itemId = ev.item_id;
+        }
+        if (ev.type === 'conversation.item.input_audio_transcription.partial' && !rt.ending &&
+            !rt.handoff?.transcriptionPaused && rt.callerSpeaking && rt.listenTurn?.itemId === ev.item_id &&
+            typeof ev.item_id === 'string' && typeof ev.transcript === 'string') {
+          const text = ev.transcript.trim();
+          this.records.setPartialTranscript(rt, text ? { item_id: ev.item_id, text } : null);
         }
         if (ev.type === 'conversation.item.input_audio_transcription.completed' && typeof ev.transcript === 'string' && ev.transcript.trim()) {
           this.records.addTranscript(rt,'caller',ev.transcript.trim());
@@ -1373,6 +1415,8 @@ export class CallManager extends EventEmitter {
       });
     }
     grok.on('close', (code: number) => {
+      if (listening) this.records.setPartialTranscript(rt, null);
+      if (rt.monitor) return;
       rt.script?.controller.abort('disconnected');
       if (!rt.ended && (rt.aiDetached || rt.rec.handoff?.state === 'connected')) {
         // After a handoff the call belongs to the owner: losing the AI only ends monitoring.
@@ -1381,7 +1425,7 @@ export class CallManager extends EventEmitter {
       }
       if (!rt.ended && grok.openedAt) {
         this.records.addTranscript(rt, 'event', `Voice AI disconnected (${code})`);
-        rt.rec.endReason ??= 'ai_disconnected';
+        rt.rec.endReason ??= live && passive ? 'transcription_failed' : 'ai_disconnected';
         void this.hangupCaller(rt);
       }
     });
@@ -1396,6 +1440,16 @@ export class CallManager extends EventEmitter {
       return;
     }
     if (rt.ended || rt.ending || rt.aiDetached || rt.rec.endReason) { grok.close(); return; }
+    if (live && passive) {
+      if (listening) return this.playOpening(rt);
+      const health = await probeAsr(AbortSignal.timeout(3000));
+      if (rt.ended || rt.ending || rt.rec.endReason) return;
+      if (health.state!=='ready') {
+        rt.rec.endReason = 'transcription_failed';
+        return this.hangupCaller(rt);
+      }
+      return startVoicemail(rt, this.ari, this.records, () => void this.hangupCaller(rt));
+    }
     log('grok', `${rt.rec.id} connected to ${live ? provider.label : 'MOCK realtime'} (${voice.model})`);
     if (!listening && !rt.rec.voicemail && !rt.expectedCallback && opening === 'normal' && voice.greetings.length) {
       const choices = greetingChoices(voice.greetings, rt.rec.direction, rt.rec.language!, rt.rec.greetingId);
@@ -1529,7 +1583,7 @@ export class CallManager extends EventEmitter {
   }
 
   private onGrok(rt: Runtime, ev: any): void {
-    if (rt.ended || rt.aiDetached || (rt.rec.endReason && (rt.speech ?? config).voiceProvider==='openai')) return;
+    if (rt.ended || rt.aiDetached || rt.monitor || (rt.rec.endReason && (rt.speech ?? config).voiceProvider==='openai')) return;
     if (rt.script && ev.type?.startsWith('response.')) {
       if (ev.type==='response.created') rt.grok?.send({type:'response.cancel'});
       return;
@@ -1912,6 +1966,7 @@ export class CallManager extends EventEmitter {
   private async teardown(rt: Runtime): Promise<void> {
     if (rt.ended) return;
     rt.ended = true;
+    this.records.setPartialTranscript(rt, null);
     if (rt.rec.carrierRate) rt.rec.endedAt ??= nowIso();
     rt.script?.controller.abort('ended');
     this.stopHumanWait(rt);
@@ -1927,6 +1982,7 @@ export class CallManager extends EventEmitter {
       await drainTranscription(rt);
       rt.drainingTranscript = false;
     }
+    rt.monitor?.close();
     rt.grok?.close();
     if (rt.afterSpeechTimer) clearTimeout(rt.afterSpeechTimer);
     rt.media?.close();

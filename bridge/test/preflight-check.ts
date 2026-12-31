@@ -95,7 +95,14 @@ try {
   const override = (await tool({profile_id:profile.id})).candidates[0];
   assert.equal(override.provider,'openai');
   assert.equal(override.mode,'live');
-  assert.equal(override.transcription,true);
+  assert.equal(override.transcription,false,'OpenAI has no caller text without local ASR');
+  assert.equal(override.requires_cohere,false);
+  const noAsr = await tool({...listen,profile_id:profile.id});
+  assert.equal(noAsr.cohere.state,'not_configured');
+  assert.equal(noAsr.candidates[0].provider,'local');
+  assert.equal(noAsr.candidates[0].transcription,false);
+  assert.equal(noAsr.candidates[0].requires_cohere,true);
+  assert(noAsr.candidates[0].reasons.includes('cohere_unavailable'));
   assert.equal(override.say,null);
   database().prepare('UPDATE assistants SET agent_id=? WHERE id=?').run('assigned',profile.id);
   assert.equal(await tool({profile_id:profile.id}),null);

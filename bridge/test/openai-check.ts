@@ -2,6 +2,8 @@
 // entry point against a local GA Realtime peer and synthetic PCMU frames.
 import assert from 'node:assert/strict';
 import { EventEmitter, once } from 'node:events';
+import { createServer } from 'node:http';
+import { silence, tone } from '../src/audio.ts';
 import { setTimeout as wait } from 'node:timers/promises';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { testDataDir } from './test-data.ts';
@@ -20,6 +22,7 @@ const { saveSettings, editProfile, reloadPreferences } = await import('../src/ad
 const { resolveSpeech } = await import('../src/profiles.ts');
 const { database, closeStore } = await import('../src/store.ts');
 const { voiceProvider } = await import('../src/voice-provider.ts');
+const { OpenAISession } = await import('../src/openai.ts');
 const { CallManager } = await import('../src/calls.ts');
 const { startMcp } = await import('../src/mcp.ts');
 const model = 'gpt-realtime-2.1-mini';
@@ -103,7 +106,93 @@ peer.on('connection',(ws,req)=>{
   ws.on('message',raw=>sent.push(JSON.parse(raw.toString())));
 });
 const send = (event:object)=>socket.send(JSON.stringify(event));
+
+// Exercise the live adapter against the loopback peer only. Local ASR must
+// neither enable another cloud model nor trigger duplicate speech events.
+async function checkLocalTranscript() {
+  let requests=0, aborted=false;
+  const companion=createServer(async (req,res)=>{
+    assert.equal(req.url,'/transcribe');
+    assert.equal(req.headers.authorization,undefined);
+    assert.equal(req.headers['content-type'],'audio/x-pcm-s16le-8000');
+    for await (const _ of req) { /* drain PCMU decoded to PCM */ }
+    requests++;
+    if (requests===2) {
+      res.on('close',()=>{ aborted=true; });
+      return;
+    }
+    res.setHeader('content-type','text/plain; charset=utf-8');
+    if (requests===3) { res.statusCode=503; res.end('Synthetic private error'); return; }
+    res.end('Synthetic local text');
+  }).listen(0,'127.0.0.1');
+  await once(companion,'listening');
+  process.env.COHERE_PORT=String((companion.address() as {port:number}).port);
+  const update={type:'session.update',session:{tools:[],instructions:'Test',voice:'marin',
+    audio:{input:{format:{type:'audio/pcmu'},transcription:{language_hint:'en'}},output:{format:{type:'audio/pcmu'}}}}};
+  const phrase=Buffer.concat([tone(550,200),silence(800)]);
+  const observed:any[]=[];
+  async function open() {
+    const agent=new OpenAISession('synthetic',true);
+    agent.on('event',event=>observed.push(event));
+    await agent.connect('ws://127.0.0.1:'+port+'/v1/realtime?model='+model,'mock-key');
+    agent.send(update);
+    send({type:'session.updated'});
+    return agent;
+  }
+  let agent:InstanceType<typeof OpenAISession>|undefined;
+  try {
+    agent=await open();
+    agent.appendAudio(phrase);
+    send({type:'conversation.item.input_audio_transcription.completed',transcript:'Unexpected remote text'});
+    await until(()=>observed.some(e=>e.transcript==='Synthetic local text'));
+    assert.equal(agent.callerTextCurrent,true);
+    agent.send(update);
+    await until(()=>sent.filter(e=>e.type==='session.update').length===2);
+    assert.deepEqual(observed.filter(e=>e.transcript).map(e=>e.transcript),['Synthetic local text']);
+    assert(!observed.some(e=>e.type.startsWith('input_audio_buffer.speech_')));
+    assert.equal(sent.filter(e=>e.type==='input_audio_buffer.append').length,1);
+    assert(!JSON.stringify(sent).includes('Synthetic local text'));
+    agent.appendAudio(phrase);
+    assert.equal(agent.callerTextCurrent,false,'a new utterance invalidates the last result immediately');
+    await until(()=>requests===2);
+    agent.close();
+    await until(()=>aborted && peer.clients.size===0);
+
+    agent=await open();
+    const original=console.log, warnings:string[]=[];
+    try {
+      console.log=(...args)=>warnings.push(args.join(' '));
+      agent.appendAudio(phrase);
+      await until(()=>warnings.some(line=>line.includes('Local caller transcription unavailable')));
+    } finally { console.log=original; }
+    assert.doesNotMatch(warnings.join(' '),/Synthetic private error|Synthetic local text|mock-key/);
+    agent.appendAudio(phrase);
+    await until(()=>sent.filter(e=>e.type==='input_audio_buffer.append').length===4);
+    assert.equal(requests,3);
+    assert.equal(agent.callerTextCurrent,false);
+    assert(agent.open);
+    agent.close();
+    await until(()=>peer.clients.size===0);
+
+    delete process.env.COHERE_PORT;
+    agent=await open();
+    agent.appendAudio(phrase);
+    await until(()=>sent.filter(e=>e.type==='input_audio_buffer.append').length===5);
+    assert.equal(requests,3);
+    assert.equal(agent.callerTextCurrent,false);
+    assert(agent.open);
+    assert(sent.filter(e=>e.type==='session.update').every(e=>!('transcription' in e.session.audio.input)));
+  } finally {
+    agent?.close();
+    delete process.env.COHERE_PORT;
+    companion.close();
+    companion.closeAllConnections();
+  }
+  await until(()=>peer.clients.size===0);
+  sent.length=0;
+}
 try {
+  await checkLocalTranscript();
   assert.equal(JSON.parse(await tool('get_system_status')).voice_provider,'openai');
   const dial = {destination:'1001',objective:'Synthetic call',confirm:true,context_pack:'synthetic-private-pack',
     contact:'synthetic-private-contact',instructions:'synthetic-private-instructions'};
@@ -174,8 +263,7 @@ try {
   assert.equal(session.audio.output.format.type,'audio/pcmu');
   assert.equal(session.audio.input.format.type,'audio/pcmu');
   assert.equal(session.audio.input.turn_detection.interrupt_response,true);
-  assert.equal(session.audio.input.transcription.model,'gpt-transcribe');
-  assert.equal(session.audio.input.transcription.language,'en');
+  assert(!('transcription' in session.audio.input));
   assert(session.tools.some((t:any)=>t.name==='ask_operator'));
   media.emit('audio',audio);
   send({type:'session.updated'});
