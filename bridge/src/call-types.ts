@@ -149,6 +149,12 @@ export interface Runtime {
   voicemailListening?: boolean;
   outboundAnswer?: OutboundAnswer;
   humanHandoffCallbackNumber?: string;
+  listenTurn?: { itemId?: string; eligible: boolean };
+  humanWait?: {
+    timer?: NodeJS.Timeout;
+    active: () => boolean;
+    unsubscribe: () => void;
+  };
   greetTimer?: NodeJS.Timeout;
   greetingChoices?: Greeting[];
   rec: CallRecord;

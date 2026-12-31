@@ -21,16 +21,18 @@ The tool descriptions the server sends are the authoritative reference; this pag
 | Tool | Arguments | What it does |
 |---|---|---|
 | `preview_call` | Same as `make_call` without `confirm` | Offline plan for clients with `calls:place`. No approval, call, task or line reservation. |
+| `preflight_call` | Same as `preview_call` | [Check line, speech and transfer readiness](#call-preflight) without dialling |
 | `make_call` | `destination`, `objective`, `confirm`, optional [call mode and announcement](#outbound-call-modes), `instructions`, `conversation_context`, `context_pack`, `contact`, `callee_is_owner`, `maximum_duration`, `language`, `greeting_id`, `handoff`, `handoff_on_human`, `menu_choices`, `callback`, `outbound_voicemail` | Places a call. `confirm` must be `true`, and only after the user approved this call. `destination` is an allowed extension or, with real-world dialling on, a `+E.164` number. Returns `call_id` and the [gateway](configuration.md#mcp-gateway-policy) for real-world calls |
 | `list_callbacks` | none | Numbers, task IDs, claim and status. Times are Unix milliseconds. Excludes private task details |
 | `close_callback` | `task_id`, `status` | With owner approval, mark a task `completed` or `cancelled`. Stops any active AI session using its details |
 | `get_call_status` | `call_id` | Status (`queued`, `ringing`, `answered`, `completed`, `failed`, `busy`, `no_answer`, `rejected`), timings, `end_reason`, handoff state |
-| `get_call_transcript` | `call_id`, optional `since_index` | Transcript so far. Roles: `assistant`, `caller`, `operator`, `dtmf_in`, `dtmf_out`, `event` |
+| `get_call_transcript` | `call_id`, optional `since_index`, `roles`, `timeout_s` | Read a snapshot or [wait for a matching entry](#transcript-waits) |
 | `update_call_context` | `call_id`, optional `instructions`, `additional_context`, `language`, `greeting_id`, `mode` (`session`, `inject`, `both`), `respond_now` | Steers an active call |
 | `handoff_call` | `call_id`, optional `mode`, `brief` | Puts an answered call through to the owner now. The call's mode is used if omitted and allowed. Available when at least one [handoff mode is allowed](handoff.md#handoff-permissions) |
 | `say` | `call_id`, `text`, optional `interrupt`, `interruptible` | Makes the voice agent speak exactly `text` (see below) |
 | `send_dtmf` | `call_id`, `digits` | Presses keys (0-9, `*`, `#`) |
 | `hang_up` | `call_id` | Ends an active or ringing call |
+| `wait_for_human` | `call_id`, `on_human` (`cold_handoff` with `confirm: true`, or `cancel`) | [Arm or cancel a one-shot transfer after manual navigation](handoff.md#wait-for-a-human-after-a-menu) |
 | `get_call_result` | `call_id` | Outcome, summary, transcript, duration, estimated cost, follow-ups |
 | `list_calls` | optional `limit` | Recent calls, newest first, including screened gateway calls |
 | `get_call_context` | `call_id` | Call details, instructions and its private context pack |
@@ -60,6 +62,42 @@ For ended outbound calls, `get_call_status` (`calls:read`) and dashboard history
 the initial conversation or listening configuration. Playback leaves this field empty. `sessionUpdateObserved` records a session update event.
 Neither proves disclosure playback or provider-side model resolution. The receipt follows call history
 retention. Existing call content and transcript permissions still apply separately.
+
+### Call preflight
+
+Use `preflight_call` with the same arguments as [preview_call](#preview-and-receipt). Requires
+`calls:place` and `system:read`. The bridge validates the plan before probing. Invalid destinations,
+profiles or incompatible options fail without placing a call. Check the [call mode](#outbound-call-modes)
+and permissions before trying again. Preflight never reserves a line, contacts a voice provider,
+creates a callback or grants approval. Always obtain approval for the specific call.
+
+Check `pbx_connected` and global `capacity_available`. For dynamic routes, check **every** candidate.
+The bridge selects the actual line at dial time. Each candidate includes the following information.
+
+| Field | Interpretation |
+|---|---|
+| `line`, `provider`, `mode` | Selected gateway or internal route, voice provider and live or mock mode |
+| `outgoing`, `reasons` | [Line readiness](#line-readiness). Internal extensions have no gateway and report `not_applicable` |
+| `maximum_duration` | Effective seconds after applying the requested duration, defaults and caps. Zero means unlimited |
+| `transcription` | This client can read transcripts and a voice session is configured. Playback has none |
+| `say` | `kokoro` or `xai` when the client can request exact speech, otherwise null. Wait for openings and automatic screening to finish |
+| `cold_transfer` | Client and policy allow a manual cold transfer. For playback this checks `after_playback: "cold"` instead |
+| `requires_kokoro` | This setup needs local rendering even without a manual `say` |
+
+Check `reasons` for `voice_unavailable` (missing account credentials) and `kokoro_unavailable`
+(required local speech failed) even if the gateway is ready.
+
+The top-level `kokoro` reports `state` and measured `latency_ms`. Only a fixed synthetic line goes
+to the configured loopback renderer. `not_configured` skips the probe and returns null latency.
+`unavailable` means the probe failed or exceeded three seconds. When a required renderer is
+missing, preflight reports `kokoro_unavailable` in that candidate's reasons. Preview and dial
+still reject a setup that requires an unconfigured renderer. Restore the renderer
+before relying on local speech. A `ready` response cannot verify provider connectivity, handset
+registration, audio delivery or transfer completion.
+
+The [synthetic preflight checks](../bridge/test/preflight-check.ts) cover scope denial, incompatible
+inputs, missing or invalid audio, disabled transfers and duration limits. They use mock gateways and
+a loopback renderer to verify routing, cold transfer eligibility and exact speech without dialling.
 
 ### Outbound call modes
 
@@ -101,12 +139,12 @@ allowed test extension and a locally installed recording.
   system or automated menu can answer. An unanswered transfer ends the call. Configured hold audio
   and connection tones still apply.
 - Listen starts sending audio to the provider after any disclosure. Provider charges can apply.
-  Read `get_call_transcript` with `calls:transcript`. With `calls:control`, use `say` (local Kokoro),
+  Read `get_call_transcript` with `calls:transcript`. With `calls:control`, use `send_dtmf`, `say` (local Kokoro),
   `handoff_call` with `mode: "cold"`, or `hang_up`. Transcription pauses before transfer and resumes only after the caller returns from a missed
   transfer. At hangup the bridge waits up to 1.5 seconds for the last transcript. The
   separate `listen_call` tool invites the owner onto an interactive call.
 - Playback and listen keep the duration limit. Caller speech cannot interrupt local announcements.
-  They skip automatic greetings and agent prompts. Omit callbacks, agent handoffs, menu navigation,
+  They skip automatic greetings and agent prompts. Omit callbacks, agent handoffs, `handoff_on_human`, `menu_choices`,
   voicemail options and saved greetings. Neither mode supports `update_call_context` or a switch to
   conversation mid-call. The normal call-start webhook still receives its configured context.
 
@@ -182,6 +220,26 @@ extending the deadline. A successful `end_call` completes the task. On unfinishe
 update `callback_progress`. Use `close_callback` to revoke access. Closing or expiring a task preserves
 call history. On bridge restart, interrupted claims are released and unfinished originating calls grant
 no access.
+
+### Transcript waits
+
+Use `get_call_transcript` with `calls:transcript` to follow a single call. For example,
+`{"call_id":"example","since_index":0,"roles":["caller"],"timeout_s":15}` returns existing
+caller entries immediately or waits for the next one. Omit `roles` for every entry. Otherwise
+supply a non-empty list drawn from `caller`, `assistant`, `operator`, `system`, `dtmf_in`, `dtmf_out` and `event`.
+The [general event stream](#operator-questions) does not carry these entries.
+
+- Pass the returned `next_index` as `since_index` on the next read, including after a timeout.
+  This cursor counts **all** entries, including skipped roles. Keep a separate cursor per call and filter.
+- Omit `timeout_s` or use zero for a snapshot. Positive waits use the same limits as
+  [operator waits](#operator-questions). Keep the wait shorter than the client's request timeout.
+- If `timed_out` is true, no matching entry arrived. Check `status` and keep supervising the call.
+  A terminal status ends the wait even with no matches. Process any final entries and stop.
+- An unknown call or invalid filter returns an error. Check the ID and filter before retrying the read.
+  Disconnecting or revoking access cancels an outstanding wait. Resume from the last cursor only with valid access.
+
+[Synthetic checks](../bridge/test/transcript-check.ts) cover snapshots, filtered cursors, simultaneous readers,
+call isolation, timeout and terminal status, plus MCP validation, access limits and cancellation.
 
 ### `say`
 

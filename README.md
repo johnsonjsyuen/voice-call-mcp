@@ -128,6 +128,12 @@ Other clients (Cursor, Claude Code, VS Code, anything that speaks Streamable HTT
 [`resources/`](resources/README.md). Claude Desktop and other stdio-only clients use the bundled
 [stdio wrapper](docs/setup.md#stdio-clients-claude-desktop) (`bridge/src/stdio.ts`), which forwards to the HTTP server.
 
+For clients that support agent skills, copy the [voice-call folder](skills/voice-call/SKILL.md)
+into the client's skills directory. For example, from the repository root, run
+`mkdir -p ~/.agents/skills && cp -R skills/voice-call ~/.agents/skills/` for a first install.
+Reload the client to discover the skill. It guides menu navigation, hold updates and transfers.
+The client still needs a configured MCP connection and permission for each action.
+
 Details: [docs/setup.md](docs/setup.md#7-connect-grok-bot-or-another-mcp-client) and [docs/mcp.md](docs/mcp.md).
 
 ## Documentation
