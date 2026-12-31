@@ -61,7 +61,9 @@ class Ari extends EventEmitter {
     return {id};
   }
   joiningOwner?: () => Promise<void>;
-  async addToBridge(_bridge:string,channel:string) {
+  callerBridge?: string;
+  async addToBridge(bridge:string,channel:string) {
+    if (channel.startsWith('out-')) this.callerBridge=bridge;
     if (channel.startsWith('owner-')) await this.joiningOwner?.();
   }
   async removeFromBridge() {}
@@ -281,22 +283,83 @@ try {
     assert(!sent.some(e=>e.type==='response.create'));
   });
 
+  // A queue announcement can be transcribed before the preceding greeting.
+  // Neither the first approval nor a renewed one may act on the older turn.
   await scenario(false,{call_mode:'listen'},async ({id,send,ari,tool,calls})=>{
-    let release: (() => void) | undefined;
-    ari.creatingHold=()=>new Promise<void>(resolve=>{ release=resolve; });
     const call_id=id;
     const arm={call_id,on_human:'cold_handoff',confirm:true};
-    const limited=createMcpClient(config.dataDir,'Synthetic control',['calls:control']);
-    assert.match(await tool('wait_for_human',arm,limited.token),/not found/i);
-    assert.equal(JSON.parse(await tool('wait_for_human',arm)).status,'waiting');
-    send(transcript('Hello?'));
-    await until(()=>!!release,'hold setup');
-    assert.equal(calls.get(id)?.handoff?.state,'ringing');
-    await tool('hang_up',{call_id});
-    release!();
-    await wait(50);
-    assert.equal(ari.originated.length,1,'no dial after hangup during hold setup');
+    function turn(item_id:string) {
+      send({type:'input_audio_buffer.speech_started',item_id});
+      send({type:'input_audio_buffer.speech_stopped',item_id});
+    }
+    for (const phase of ['initial','renewed']) {
+      turn('old-'+phase);
+      turn('queue-'+phase);
+      send({...transcript('Please remain on the line.'),item_id:'queue-'+phase});
+      await until(()=>calls.get(id)?.transcript.at(-1)?.text==='Please remain on the line.','newer announcement');
+      if (phase==='renewed') {
+        assert.equal(JSON.parse(await tool('wait_for_human',{call_id,on_human:'cancel'})).status,'cancelled');
+      }
+      const {next_seq}=JSON.parse(await tool('wait_for_human',arm));
+      // The last pre-arm item must also stay ineligible, even if replayed.
+      send({...transcript('Hi.'),item_id:'queue-'+phase});
+      send({...transcript('Hello?'),item_id:'old-'+phase});
+      await until(()=>calls.get(id)?.transcript.at(-1)?.text==='Hello?','delayed greeting');
+      const events=JSON.parse(await tool('wait_for_call_event',{call_id,since_seq:next_seq,timeout_s:1.1}));
+      assert.equal(events.timed_out,true,'no transfer from a greeting before '+phase+' approval');
+      assert.equal(ari.originated.length,1);
+      assert(calls.waitingForHuman(id));
+    }
+    // Two missing IDs cannot establish that a late transcript belongs to this turn.
+    const since_seq=calls.eventSeq;
+    send({type:'input_audio_buffer.speech_started'});
+    send({type:'input_audio_buffer.speech_stopped'});
+    send(transcript('Hi.'));
+    await until(()=>calls.get(id)?.transcript.at(-1)?.text==='Hi.','untagged transcript');
+    assert.equal(JSON.parse(await tool('wait_for_call_event',{call_id,since_seq,timeout_s:1.1})).timed_out,true);
+    assert.equal(ari.originated.length,1);
+    turn('fresh');
+    send({...transcript('This is Sam speaking.'),item_id:'fresh'});
+    await until(()=>ari.originated.length===2,'fresh greeting after rearming');
   });
+
+  for (const stop of ['hang_up','revoke']) {
+    await scenario(false,{call_mode:'listen'},async ({id,send,ari,tool,calls,media,sent})=>{
+      let release: (() => void) | undefined;
+      ari.creatingHold=()=>new Promise<void>(resolve=>{ release=resolve; });
+      const call_id=id;
+      const arm={call_id,on_human:'cold_handoff',confirm:true};
+      const callerBridge=ari.callerBridge;
+      assert(callerBridge);
+      if (stop==='hang_up') {
+        const limited=createMcpClient(config.dataDir,'Synthetic control',['calls:control']);
+        assert.match(await tool('wait_for_human',arm,limited.token),/not found/i);
+      }
+      const {token:bearer,client}=createMcpClient(config.dataDir,'Synthetic hold '+stop,['calls:control','calls:transcript']);
+      assert.equal(JSON.parse(await tool('wait_for_human',arm,bearer)).status,'waiting');
+      send(transcript('Hello?'));
+      await until(()=>!!release,'hold setup');
+      assert.equal(calls.get(id)?.handoff?.state,'ringing');
+      if (stop==='hang_up') await tool('hang_up',{call_id});
+      else assert(revokeMcpClient(config.dataDir,client.id));
+      release!();
+      if (stop==='revoke') {
+        await until(()=>ari.originated.length>1 || calls.get(id)?.handoff?.state==='failed','revoked hold released');
+        assert.equal(ari.originated.length,1,'no owner dial after revocation');
+        assert.equal(calls.get(id)?.handoff?.failedReason,'access_revoked');
+        assert.equal(ari.callerBridge,callerBridge,'caller returned to original bridge');
+        assert.equal(calls.get(id)?.status,'answered');
+        assert(!ari.hung.includes('out-'+id));
+        media.emit('audio',audio);
+        await until(()=>sent.some(e=>e.type==='input_audio_buffer.append'),'listening resumed after revocation');
+        const sinceSeq=calls.eventSeq;
+        await calls.shutdown();
+        const end=await calls.waitForEvents({callId:id,sinceSeq,timeoutMs:100,wake:'any'});
+        assert(!end.events.some(e=>e.handoff_status==='unanswered_message'),'no missed ring when the owner was never dialled');
+      } else await wait(50);
+      assert.equal(ari.originated.length,1,'no dial after '+stop+' during hold setup');
+    });
+  }
 
   for (const stop of ['cancel','hang_up','revoke']) {
     await scenario(false,{call_mode:'listen'},async ({id,send,calls,ari,tool})=>{

@@ -89,27 +89,33 @@ The tool returns immediately. Pass its `next_seq` as `since_seq` to
 Keep following [caller transcripts](mcp.md#transcript-waits) alongside these events.
 If the client can run only one wait at a time, alternate short event waits with transcript snapshots.
 
-The bridge considers new English caller transcripts only. It reuses the answer classifier,
-waits 900 ms for a possible continuation and attempts one cold transfer. Further speech
+When the provider reports speech boundaries, a greeting must match the ID of the
+latest turn started after arming. Late or unidentifiable transcripts remain readable
+but cannot trigger a transfer. If the provider supplies neither turn boundaries nor
+IDs, the bridge can only use transcript arrival order.
+
+The bridge checks for English greetings, waits 900 ms for a possible
+continuation and attempts one cold transfer. Further speech
 can invalidate a greeting. No additional voice session opens. Detection is approximate.
 A recording can sound human and an unfamiliar greeting may be missed. Keep supervising
 until connected or the call ends. The original duration limit still applies.
 
 | Situation | Operator action |
 |---|---|
-| A person has already answered | Use the authorised `handoff_call` directly. Earlier greetings are ignored. |
+| A person has already answered | Use the authorised `handoff_call` directly. Detection does not replay earlier transcripts. |
 | More menu prompts or a missed human greeting | Send `on_human: "cancel"` with the call ID before using manual controls. Check `get_call_status` for `waiting_for_human: true` or a transfer in progress. |
 | Transfer already started | Check handoff status. Cancelling detection cannot recall a ring. |
 | Stop requested | Use `hang_up` immediately. Do not redial. |
-| Access revoked or transfer unavailable | Detection stops. Check for a cancelled or failed handoff. |
+| Access revoked before dialling | Detection stops. If hold setup has begun, the transfer fails with `access_revoked` and the bridge returns the caller from hold without ringing the owner. |
 | Owner misses the ring | Listening resumes without an automatic retry. Ask before another attempt. |
 
 ### Synthetic verification
 
-Use the [mock workflow](../CONTRIBUTING.md#development). Check hold messages, menus,
-recording cues, greetings and split speech separately. Exercise the complete menu through
-transfer, cancellation during the delay and hangup while armed in
-[`scripted-check.ts`](../bridge/test/scripted-check.ts). Only the first flow should ring.
+Use the [mock workflow](../CONTRIBUTING.md#development) and
+[`scripted-check.ts`](../bridge/test/scripted-check.ts). Verify that a fresh greeting
+rings once after rearming, while delayed greetings, ambiguous turn IDs and split
+announcements leave the owner phone silent. Revoke access during hold setup and
+check that the caller returns to the original bridge with transcription active.
 
 ## What happens
 

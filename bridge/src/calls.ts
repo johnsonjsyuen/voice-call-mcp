@@ -1348,18 +1348,22 @@ export class CallManager extends EventEmitter {
           rt.rec.setupReceipt.sessionUpdateObserved = true;
         if (ev.type === 'input_audio_buffer.speech_started') {
           rt.callerSpeaking = true;
-          if (rt.humanWait) {
-            rt.humanWait.speechItem = ev.item_id;
-            clearTimeout(rt.humanWait.timer);
-          }
+          // Track turns even before arming. A transcript can arrive out of order
+          // or after the operator has cancelled and approved a different wait.
+          rt.listenTurn = { itemId: ev.item_id, eligible: !!rt.humanWait };
+          clearTimeout(rt.humanWait?.timer);
         }
-        if (ev.type === 'input_audio_buffer.speech_stopped') rt.callerSpeaking = false;
+        if (ev.type === 'input_audio_buffer.speech_stopped') {
+          rt.callerSpeaking = false;
+          if (rt.listenTurn && ev.item_id) rt.listenTurn.itemId = ev.item_id;
+        }
         if (ev.type === 'conversation.item.input_audio_transcription.completed' && typeof ev.transcript === 'string' && ev.transcript.trim()) {
           this.records.addTranscript(rt,'caller',ev.transcript.trim());
-          // A previous turn's transcription may arrive after the next utterance starts.
-          const current = rt.humanWait?.speechItem;
-          if (!rt.callerSpeaking && (!current || !ev.item_id || current === ev.item_id))
-            this.observeHumanWait(rt, ev.transcript);
+          // Only an untagged transcript-only stream can fall back to arrival
+          // order. A tagged completion must match a turn from this approval.
+          const turn = rt.listenTurn;
+          const eligible = turn ? turn.eligible && !!turn.itemId && turn.itemId === ev.item_id : !ev.item_id;
+          if (!rt.callerSpeaking && eligible) this.observeHumanWait(rt, ev.transcript);
         }
       });
     } else if (!rt.rec.voicemail) {
@@ -1830,6 +1834,7 @@ export class CallManager extends EventEmitter {
     const wait = rt.humanWait;
     if (!wait) return;
     rt.humanWait = undefined;
+    if (rt.listenTurn) rt.listenTurn.eligible = false;
     clearTimeout(wait.timer);
     wait.unsubscribe();
     if (reason) this.emitEvent({ type: 'handoff', call_id: rt.rec.id, handoff_mode: 'cold', handoff_status: 'cancelled', reason });
@@ -1849,7 +1854,7 @@ export class CallManager extends EventEmitter {
         return;
       }
       this.stopHumanWait(rt);
-      void this.handoffs.startHandoff(rt, { mode: 'cold', by: 'operator' }).catch(() => {
+      void this.handoffs.startHandoff(rt, { mode: 'cold', by: 'operator', canDial: wait.active }).catch(() => {
         this.emitEvent({ type: 'handoff', call_id: rt.rec.id, handoff_mode: 'cold', handoff_status: 'failed', reason: 'unavailable' });
       });
     }, 900);

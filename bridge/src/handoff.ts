@@ -183,7 +183,10 @@ export class Handoffs {
     return true;
   }
 
-  async startHandoff(rt: Runtime, p: { mode?: HandoffMode; brief?: string; by: 'agent' | 'operator'; humanAnswer?: boolean }): Promise<void> {
+  async startHandoff(rt: Runtime, p: {
+    mode?: HandoffMode; brief?: string; by: 'agent' | 'operator'; humanAnswer?: boolean;
+    canDial?: () => boolean;
+  }): Promise<void> {
     const rec = rt.rec;
     const mode = this.checkHandoff(rt, p);
     const h: NonNullable<Runtime['handoff']> = rt.handoff?.listener ? rt.handoff : { ownerChannelId: `owner-${rec.id}-${Date.now().toString(36)}` };
@@ -215,6 +218,13 @@ export class Handoffs {
         if (h.ownerGone) await this.failHandoff(rt, 'unavailable');
         else if (h.listener === 'listening') await this.ownerReady(rt);
         return; // If still ringing, onOwnerAnswered will finish the transfer.
+      }
+      // Holding the caller takes several async PBX operations. An armed
+      // transfer's client may have lost access since the greeting was detected.
+      if (p.canDial && !p.canDial()) {
+        h.ownerGone = true; // No owner leg was originated.
+        await this.failHandoff(rt, 'access_revoked');
+        return;
       }
       await this.dialOwner(rt);
     } catch (e: any) {
@@ -486,7 +496,7 @@ export class Handoffs {
   /** handoff_unanswered: call-webhook POST (wakes Call Operator) + MCP event, same path as missed_call_screened. */
   sendHandoffUnanswered(rt: Runtime): void {
     const r = rt.rec, info = r.handoff;
-    if (info?.state !== 'failed' || info.messageSentAt) return;
+    if (info?.state !== 'failed' || info.failedReason === 'access_revoked' || info.messageSentAt) return;
     info.messageSentAt = nowIso();
     fireHandoffUnansweredWebhook({
       type: 'handoff_unanswered', call_id: r.id, direction: r.direction, remote_party: r.remoteParty, remote_name: r.callerInfo?.name ?? null,
