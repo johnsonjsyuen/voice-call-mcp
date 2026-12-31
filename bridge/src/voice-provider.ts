@@ -51,8 +51,9 @@ const offline:Provider = {
   },
 };
 
-export function voiceProvider(account:Account = config,passive=false):Provider {
-  if (passive && account.mode==='live') return offline;
+export function voiceProvider(account:Account = config,passive=false,rolling=false):Provider {
+  if (passive && account.mode==='live')
+    return rolling ? {...offline, create:()=>new LocalAsr(true)} : offline;
   if (!isVoiceProvider(account.voiceProvider)) throw new Error('Choose an installed voice provider.');
   if (account.voiceProvider==='openai' && account.mode==='live')
     return {...providers.openai, create:label=>new OpenAISession(label,true)};

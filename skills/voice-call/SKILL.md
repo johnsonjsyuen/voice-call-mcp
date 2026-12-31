@@ -41,6 +41,9 @@ waits and use `hang_up` immediately for this active or ringing call. Verify term
 - Read `get_call_transcript` with `call_id`, `roles: ["caller"]`, `since_index: 0` and
   `timeout_s: 10`. Pass each `next_index` back as `since_index`. Omitting the timeout returns
   immediately. On timeout, check call status and continue while active. Stop on terminal status.
+- For early menu text in live listen, start with `since_partial_seq: 0` and pass back
+  `next_partial_seq`. Treat `partial` as a replacement snapshot that can revise words or digits.
+  Clear it when null. Read final entries separately using `since_index`.
 - On an answered call, wait for an unambiguous option in the latest prompt. Ignore stale
   prompts when a batch arrives. Use `send_dtmf` once for that option
   or `say` for a short, exact approved response via local Kokoro. Check the following prompt

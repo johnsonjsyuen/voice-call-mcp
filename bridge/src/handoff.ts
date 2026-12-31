@@ -195,6 +195,7 @@ export class Handoffs {
     // The owner joins the media bridge before the caller reconnects. Stop
     // transcription now so no private audio reaches the provider during setup.
     h.transcriptionPaused = rec.callMode === 'listen';
+    if (h.transcriptionPaused) this.host.records.setPartialTranscript(rt, null);
     h.humanAnswer = p.humanAnswer;
     rec.handoff = { mode, state: 'ringing', requestedBy: p.by, target: config.handoffTarget, brief: p.brief || undefined, requestedAt: nowIso() };
     this.host.records.addTranscript(rt, 'event', `Handoff (${mode}) to ${config.ownerName} requested by ${p.by === 'agent' ? config.agentName : 'the operator'}${p.brief ? `: ${p.brief}` : ''}`);

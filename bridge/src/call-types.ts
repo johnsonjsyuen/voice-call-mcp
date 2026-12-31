@@ -150,6 +150,7 @@ export interface Runtime {
   outboundAnswer?: OutboundAnswer;
   humanHandoffCallbackNumber?: string;
   listenTurn?: { itemId?: string; eligible: boolean };
+  partialTranscript?: { seq: number; entry: { item_id: string; text: string } | null };
   humanWait?: {
     timer?: NodeJS.Timeout;
     active: () => boolean;

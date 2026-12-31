@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { request } from 'node:http';
 import { isUtf8 } from 'node:buffer';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { decode, rms } from './audio.ts';
 import { rendererPort } from './scripted.ts';
 
@@ -53,6 +54,7 @@ export async function probeAsr(signal: AbortSignal): Promise<{
 }
 
 type Turn = { item_id: string; audio: Buffer };
+const partialIntervalFrames = 100;
 
 // One instance per call. Only the numeric port and decoded speech reach HTTP.
 export class LocalAsr extends EventEmitter {
@@ -69,7 +71,15 @@ export class LocalAsr extends EventEmitter {
   private speaking?: string;
   private silenceTimer?: NodeJS.Timeout;
   private queue: Turn[] = [];
-  private transcribing = false;
+  private work?: Promise<void>;
+  private partialInFlight = false;
+  private draining = false;
+  private readonly rolling: boolean;
+
+  constructor(rolling = false) {
+    super();
+    this.rolling = rolling;
+  }
 
   async connect() {
     const port = asrPort();
@@ -78,6 +88,13 @@ export class LocalAsr extends EventEmitter {
     this.openedAt = Date.now();
   }
   get open() { return this.openedAt !== undefined && !this.closed; }
+  async drain(): Promise<void> {
+    this.draining = true;
+    clearTimeout(this.silenceTimer);
+    this.endpoint();
+    if (this.work) await Promise.race([this.work, sleep(5000, undefined, { ref: false })]);
+  }
+
   seconds() { return 0; }
   close(code = 1000) {
     if (this.closed) return;
@@ -101,7 +118,7 @@ export class LocalAsr extends EventEmitter {
   // 20 ms PCMU frames, 200 ms pre-roll, 60 ms to trigger and 500 ms to stop.
   // Split long prompts at the companion's 30 s limit without ending the call.
   appendAudio(chunk: Buffer) {
-    if (!this.open || !chunk.length) return;
+    if (!this.open || this.draining || !chunk.length) return;
     if (chunk.length > 16000) return this.close(1011);
     clearTimeout(this.silenceTimer);
     const input = Buffer.concat([this.tail, chunk]);
@@ -118,6 +135,10 @@ export class LocalAsr extends EventEmitter {
         this.emit('event', { type: 'input_audio_buffer.speech_started', item_id: this.speaking });
       }
       if (this.speaking && (this.quiet >= 25 || this.frames.length >= 1500)) this.endpoint();
+      else if (this.open && this.rolling && this.speaking && !this.work &&
+          this.frames.length % partialIntervalFrames === 0) {
+        this.work = this.transcribe({ item_id: this.speaking, audio: Buffer.concat(this.frames) });
+      }
     }
     if (!this.open) return;
     this.tail = Buffer.from(input.subarray(i));
@@ -126,7 +147,8 @@ export class LocalAsr extends EventEmitter {
 
   private endpoint() {
     if (!this.open || !this.speaking) return;
-    if (this.queue.length >= 2) return this.close(1011);
+    // A speculative request does not consume one of the three final-turn slots.
+    if (this.queue.length >= (this.partialInFlight ? 3 : 2)) return this.close(1011);
     const item_id = this.speaking;
     this.speaking = undefined;
     this.loud = this.quiet = 0;
@@ -135,23 +157,37 @@ export class LocalAsr extends EventEmitter {
     // Emit immediately, before HTTP. A delayed result cannot acquire a newer
     // turn's approval to transfer, even if another speaker has since stopped.
     this.emit('event', { type: 'input_audio_buffer.speech_stopped', item_id });
-    if (!this.transcribing) void this.transcribe();
+    if (this.open && !this.work) this.work = this.transcribe();
   }
 
-  private async transcribe() {
-    this.transcribing = true;
+  private async recognize(audio: Buffer) {
+    const samples = decode(audio);
+    const pcm = Buffer.alloc(samples.length * 2);
+    for (let i = 0; i < samples.length; i++) pcm.writeInt16LE(samples[i], i * 2);
+    const signal = AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(10000)]);
+    return (await companion(this.port!, signal, pcm)).trim();
+  }
+
+  private async transcribe(partial?: Turn) {
     try {
+      if (partial) {
+        this.partialInFlight = true;
+        const transcript = await this.recognize(partial.audio).catch(() => undefined);
+        this.partialInFlight = false;
+        if (this.open && this.speaking === partial.item_id && transcript !== undefined) {
+          this.emit('event', {
+            type: 'conversation.item.input_audio_transcription.partial',
+            item_id: partial.item_id, transcript,
+          });
+        }
+      }
       while (this.open && this.queue.length) {
         const { item_id, audio } = this.queue.shift()!;
-        const samples = decode(audio);
-        const pcm = Buffer.alloc(samples.length * 2);
-        for (let i = 0; i < samples.length; i++) pcm.writeInt16LE(samples[i], i * 2);
-        const signal = AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(10000)]);
-        const transcript = (await companion(this.port!, signal, pcm)).trim();
+        const transcript = await this.recognize(audio);
         if (this.open && transcript)
           this.emit('event', { type: 'conversation.item.input_audio_transcription.completed', item_id, transcript });
       }
     } catch { this.close(1011); }
-    finally { this.transcribing = false; }
+    finally { this.work = undefined; }
   }
 }

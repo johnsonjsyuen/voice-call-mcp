@@ -26,7 +26,7 @@ The tool descriptions the server sends are the authoritative reference; this pag
 | `list_callbacks` | none | Numbers, task IDs, claim and status. Times are Unix milliseconds. Excludes private task details |
 | `close_callback` | `task_id`, `status` | With owner approval, mark a task `completed` or `cancelled`. Stops any active AI session using its details |
 | `get_call_status` | `call_id` | Status (`queued`, `ringing`, `answered`, `completed`, `failed`, `busy`, `no_answer`, `rejected`), timings, `end_reason`, handoff state |
-| `get_call_transcript` | `call_id`, optional `since_index`, `roles`, `timeout_s` | Read a snapshot or [wait for a matching entry](#transcript-waits) |
+| `get_call_transcript` | `call_id`, optional `since_index`, `since_partial_seq`, `roles`, `timeout_s` | Read or [wait for transcripts](#transcript-waits) |
 | `update_call_context` | `call_id`, optional `instructions`, `additional_context`, `language`, `greeting_id`, `mode` (`session`, `inject`, `both`), `respond_now` | Steers an active call |
 | `handoff_call` | `call_id`, optional `mode`, `brief` | Puts an answered call through to the owner now. The call's mode is used if omitted and allowed. Available when at least one [handoff mode is allowed](handoff.md#handoff-permissions) |
 | `say` | `call_id`, `text`, optional `interrupt`, `interruptible` | Makes the voice agent speak exactly `text` (see below) |
@@ -146,7 +146,8 @@ allowed test extension and a locally installed recording.
 - Live listen requires [local Cohere](local-speech.md#local-companions). Recognition starts after any disclosure.
   Read `get_call_transcript` with `calls:transcript`. With `calls:control`, use `send_dtmf`, `say` (local Kokoro),
   `handoff_call` with `mode: "cold"`, or `hang_up`. Transcription pauses before transfer and resumes only after the caller returns from a missed
-  transfer. At hangup the bridge waits up to 1.5 seconds for the last transcript. The
+  transfer. At hangup the bridge waits up to five seconds for final local transcripts
+  on live listen calls and 1.5 seconds in mock mode. The
   separate `listen_call` tool invites the owner onto an interactive call.
 - Playback and listen keep the duration limit. Caller speech cannot interrupt local announcements.
   They skip automatic greetings and agent prompts. Omit callbacks, agent handoffs, `handoff_on_human`, `menu_choices`,
@@ -238,10 +239,19 @@ The [general event stream](#operator-questions) does not carry these entries.
   This cursor counts **all** entries, including skipped roles. Keep a separate cursor per call and filter.
 - Omit `timeout_s` or use zero for a snapshot. Positive waits use the same limits as
   [operator waits](#operator-questions). Keep the wait shorter than the client's request timeout.
-- If `timed_out` is true, no matching entry arrived. Check `status` and keep supervising the call.
+- If `timed_out` is true, no matching entry or requested provisional update arrived. Check `status` and keep supervising the call.
   A terminal status ends the wait even with no matches. Process any final entries and stop.
 - An unknown call or invalid filter returns an error. Check the ID and filter before retrying the read.
   Disconnecting or revoking access cancels an outstanding wait. Resume from the last cursor only with valid access.
+
+For live listen, pass `since_partial_seq: 0` on the first read to include
+provisional caller text. Pass back `next_partial_seq` independently of
+`next_index`. Long polls also wake when the provisional text changes or
+clears, if the role filter includes caller speech. Replace the previous
+provisional text with `partial.text` for its `item_id`, or clear it when
+`partial` is null. Process final entries using the regular transcript
+cursor. Provisional words and digits can change. Use them only when the
+menu option is unambiguous, and check the next prompt for acceptance.
 
 [Synthetic checks](../bridge/test/transcript-check.ts) cover snapshots, filtered cursors, simultaneous readers,
 call isolation, timeout and terminal status, plus MCP validation, access limits and cancellation.

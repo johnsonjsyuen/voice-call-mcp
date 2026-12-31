@@ -1361,7 +1361,7 @@ export class CallManager extends EventEmitter {
     const voice = rt.speech ?? config;
     const live = voice.mode === 'live';
     const passive = listening || !!rt.rec.voicemail;
-    const provider = voiceProvider(voice,passive);
+    const provider = voiceProvider(voice,passive,listening);
     const connection = {voiceProvider:voice.voiceProvider, mode:voice.mode, model:voice.model};
     const grok = provider.create(rt.rec.id);
     rt.grok = grok;
@@ -1381,6 +1381,7 @@ export class CallManager extends EventEmitter {
         if (ev.type === 'session.updated' && rt.rec.setupReceipt?.sessionSubmitted)
           rt.rec.setupReceipt.sessionUpdateObserved = true;
         if (ev.type === 'input_audio_buffer.speech_started') {
+          this.records.setPartialTranscript(rt, null);
           rt.callerSpeaking = true;
           // Track turns even before arming. A transcript can arrive out of order
           // or after the operator has cancelled and approved a different wait.
@@ -1388,8 +1389,15 @@ export class CallManager extends EventEmitter {
           clearTimeout(rt.humanWait?.timer);
         }
         if (ev.type === 'input_audio_buffer.speech_stopped') {
+          this.records.setPartialTranscript(rt, null);
           rt.callerSpeaking = false;
           if (rt.listenTurn && ev.item_id) rt.listenTurn.itemId = ev.item_id;
+        }
+        if (ev.type === 'conversation.item.input_audio_transcription.partial' && !rt.ending &&
+            !rt.handoff?.transcriptionPaused && rt.callerSpeaking && rt.listenTurn?.itemId === ev.item_id &&
+            typeof ev.item_id === 'string' && typeof ev.transcript === 'string') {
+          const text = ev.transcript.trim();
+          this.records.setPartialTranscript(rt, text ? { item_id: ev.item_id, text } : null);
         }
         if (ev.type === 'conversation.item.input_audio_transcription.completed' && typeof ev.transcript === 'string' && ev.transcript.trim()) {
           this.records.addTranscript(rt,'caller',ev.transcript.trim());
@@ -1407,6 +1415,7 @@ export class CallManager extends EventEmitter {
       });
     }
     grok.on('close', (code: number) => {
+      if (listening) this.records.setPartialTranscript(rt, null);
       if (rt.monitor) return;
       rt.script?.controller.abort('disconnected');
       if (!rt.ended && (rt.aiDetached || rt.rec.handoff?.state === 'connected')) {
@@ -1957,6 +1966,7 @@ export class CallManager extends EventEmitter {
   private async teardown(rt: Runtime): Promise<void> {
     if (rt.ended) return;
     rt.ended = true;
+    this.records.setPartialTranscript(rt, null);
     if (rt.rec.carrierRate) rt.rec.endedAt ??= nowIso();
     rt.script?.controller.abort('ended');
     this.stopHumanWait(rt);

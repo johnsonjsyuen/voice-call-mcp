@@ -167,15 +167,16 @@ function buildServer(calls: CallManager, ari: Ari, disconnected: AbortSignal, al
 
   if (allowed('calls:transcript')) s.registerTool('get_call_transcript', {
     title: 'Get call transcript',
-    description: 'Read a snapshot or wait for matching entries on one call. For spoken menu prompts use roles=["caller"] and timeout_s. Pass next_index as since_index even on timeout (it counts all roles). Stop on terminal status. General call events do not carry transcript entries.',
+    description: 'Read a snapshot or wait for matching entries on one call. For spoken menu prompts use roles=["caller"] and timeout_s. Pass next_index as since_index even on timeout (it counts all roles). For provisional listen-mode text, start with since_partial_seq=0 and pass next_partial_seq on each poll. Replace the prior partial with the returned partial snapshot, or discard it when null. Partial wording may change. Stop on terminal status. General call events do not carry transcript entries.',
     inputSchema: {
       call_id: z.string(),
       since_index: z.number().int().optional().describe('Only entries from this index on. Defaults to 0.'),
+      since_partial_seq: z.number().int().nonnegative().optional().describe('Opt in to listen-mode partial updates. Start at 0, then use next_partial_seq.'),
       roles: z.array(z.enum(['assistant','caller','operator','system','dtmf_in','dtmf_out','event'])).min(1).optional(),
       timeout_s: z.number().nonnegative().optional().describe(`Seconds to wait for a match or call end. Default 0 (snapshot), max ${eventWait}. On expiry timed_out=true.`),
     },
   }, wrap((a: any, signal) => calls.readTranscript(a.call_id, {
-    sinceIndex: a.since_index, roles: a.roles, timeoutMs: a.timeout_s ? toMs(a.timeout_s) : 0,
+    sinceIndex: a.since_index, sincePartialSeq: a.since_partial_seq, roles: a.roles, timeoutMs: a.timeout_s ? toMs(a.timeout_s) : 0,
     signal: signal ? AbortSignal.any([disconnected, signal]) : disconnected,
   })));
 

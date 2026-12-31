@@ -5,6 +5,7 @@ import type { Runtime } from './call-types.ts';
 import { config, log } from './config.ts';
 import { playScript } from './scripted.ts';
 import { tone } from './audio.ts';
+import { LocalAsr } from './local-asr.ts';
 import * as playback from './playback.ts';
 
 const fallbackCue = tone(1000, 520);
@@ -129,6 +130,10 @@ export function startVoicemail(rt: Runtime, ari: Ari, records: CallStore, hangup
 }
 
 export async function drainTranscription(rt: Runtime): Promise<void> {
+  if (rt.rec.callMode === 'listen' && rt.grok instanceof LocalAsr) {
+    await rt.grok.drain();
+    return;
+  }
   if (rt.grok?.open) {
     // A caller may hang up mid-utterance. Give server VAD a final second of
     // PCMU silence and a bounded window to return the last transcript.

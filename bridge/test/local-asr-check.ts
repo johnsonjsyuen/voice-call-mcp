@@ -35,6 +35,7 @@ const turn = Buffer.concat([speech, silent]);
 const start = 'input_audio_buffer.speech_started';
 const stop = 'input_audio_buffer.speech_stopped';
 const done = 'conversation.item.input_audio_transcription.completed';
+const partial = 'conversation.item.input_audio_transcription.partial';
 
 try {
   for (const value of ['', '0', '1023', '65536', 'localhost:4444', '9999x']) {
@@ -87,12 +88,14 @@ try {
   assert.equal(asr.textItems, 0);
 
   const long = tone(420, 2000);
+  const beforeLong = requests.length;
   for (let i = 0; i < 15; i++) asr.appendAudio(long);
   asr.appendAudio(turn);
   await once(asr, 'event', { signal });
   await once(asr, 'event', { signal });
-  assert.equal(requests[2].length, 30 * 16000);
-  assert.equal(requests[3].length, turn.length * 2);
+  assert.equal(requests.at(-2)?.length, 30 * 16000);
+  assert.equal(requests.at(-1)?.length, turn.length * 2);
+  assert.equal(requests.length, beforeLong + 2);
   assert(asr.open);
 
   // A stopped media stream must still finish the final utterance.
@@ -101,6 +104,105 @@ try {
   assert.equal((await once(asr, 'event', { signal }))[0].type, done);
   asr.close();
   await assert.rejects(asr.connect());
+
+  // Each hypothesis replaces the previous one for the same in-progress turn.
+  const rolling = new LocalAsr(true);
+  await rolling.connect();
+  const rollingRequests = requests.length;
+  respond = res => {
+    const wordings = ['For existing', 'For bookings, press two', 'For existing bookings, press two.'];
+    res.end(wordings[requests.length - rollingRequests - 1]);
+  };
+  rolling.appendAudio(long.subarray(0, long.length - 160));
+  assert.equal(requests.length, rollingRequests);
+  rolling.appendAudio(long.subarray(-160));
+  const [firstPartial] = await once(rolling, 'event', { signal });
+  assert.deepEqual(firstPartial, {
+    type: partial, item_id: 'asr-1', transcript: 'For existing',
+  });
+  const firstSnapshot = requests.at(-1)!;
+  assert.equal(firstSnapshot.length, 2 * 16000);
+  rolling.appendAudio(long);
+  const [revisedPartial] = await once(rolling, 'event', { signal });
+  assert.deepEqual(revisedPartial, {
+    type: partial, item_id: firstPartial.item_id, transcript: 'For bookings, press two',
+  });
+  const revisedSnapshot = requests.at(-1)!;
+  assert.equal(revisedSnapshot.length, 4 * 16000);
+  assert.deepEqual(revisedSnapshot.subarray(0, firstSnapshot.length), firstSnapshot);
+  rolling.appendAudio(silent);
+  const [final] = await once(rolling, 'event', { signal });
+  assert.deepEqual(final, {
+    type: done, item_id: firstPartial.item_id, transcript: 'For existing bookings, press two.',
+  });
+  assert.equal(requests.at(-1)?.length, 4.5 * 16000);
+  assert.deepEqual(requests.at(-1)?.subarray(0, revisedSnapshot.length), revisedSnapshot);
+  rolling.close();
+
+  // Skip the 4s snapshot while the 2s request is pending. A late response
+  // must never produce a partial after the end of the turn.
+  const busy = new LocalAsr(true);
+  await busy.connect();
+  const busyRequests = requests.length;
+  const busyEvents: typeof events = [];
+  busy.on('event', e => busyEvents.push(e));
+  const busyPartial = new Promise<ServerResponse>(resolve => { respond = resolve; });
+  busy.appendAudio(long);
+  const slowPartial = await busyPartial;
+  busy.appendAudio(long);
+  busy.appendAudio(silent);
+  respond = res => res.end('whole turn');
+  slowPartial.end('late hypothesis');
+  assert.equal((await once(busy, 'event', { signal }))[0].type, done);
+  assert.deepEqual(busyEvents.map(e => e.type), [start, stop, done]);
+  assert.equal(requests.length, busyRequests + 2);
+  assert.equal(requests.at(-1)?.length, 4.5 * 16000);
+  busy.close();
+
+  // A running partial leaves all three final slots available. Hangup flushes
+  // the third turn immediately and waits for final results, even while busy.
+  const draining = new LocalAsr(true);
+  await draining.connect();
+  const drainEvents: typeof events = [];
+  draining.on('event', e => drainEvents.push(e));
+  const drainPartial = new Promise<ServerResponse>(resolve => { respond = resolve; });
+  draining.appendAudio(long);
+  const pendingPartial = await drainPartial;
+  draining.appendAudio(silent);
+  draining.appendAudio(turn);
+  draining.appendAudio(speech);
+  const drained = draining.drain();
+  assert.equal(drainEvents.at(-1)?.type, stop);
+  respond = res => res.end('completed during drain');
+  pendingPartial.end('stale during drain');
+  await drained;
+  assert.deepEqual(drainEvents.filter(e => e.type === done).map(e => e.item_id), ['asr-1', 'asr-2', 'asr-3']);
+  assert(!drainEvents.some(e => e.type === partial));
+  draining.close();
+
+  const failedPartial = new LocalAsr(true);
+  await failedPartial.connect();
+  const failure = new Promise<ServerResponse>(resolve => { respond = resolve; });
+  failedPartial.appendAudio(long);
+  const rejectedPartial = await failure;
+  rejectedPartial.writeHead(503).end();
+  respond = res => res.end('final after failure');
+  failedPartial.appendAudio(silent);
+  assert.equal((await once(failedPartial, 'event', { signal }))[0].transcript, 'final after failure');
+  assert(failedPartial.open);
+  failedPartial.close();
+
+  const closedPartial = new LocalAsr(true);
+  await closedPartial.connect();
+  const partialEvents: typeof events = [];
+  closedPartial.on('event', e => partialEvents.push(e));
+  const heldPartial = new Promise<ServerResponse>(resolve => { respond = resolve; });
+  closedPartial.appendAudio(long);
+  const heldResponse = await heldPartial;
+  const aborted = once(heldResponse, 'close', { signal });
+  closedPartial.close();
+  await aborted;
+  assert.deepEqual(partialEvents.map(e => e.type), [start]);
 
   for (respond of [
     (res: ServerResponse) => { res.writeHead(302, { location: '/health' }).end(); },
@@ -137,4 +239,4 @@ try {
   server.closeAllConnections();
   server.close();
 }
-console.log('PASS local speech recognition, readiness, VAD, turn isolation, bounds and cancellation');
+console.log('PASS local speech recognition, readiness, VAD, rolling hypotheses, turn isolation and cancellation');

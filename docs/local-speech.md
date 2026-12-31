@@ -83,6 +83,17 @@ confirmation, then lack evidence to proceed. For live OpenAI calls only a
 nonempty result for the latest local utterance can authorise a callback. A
 new speech start, missing result or recognition failure invalidates prior text.
 
+Live listen also sends a growing snapshot every two seconds of buffered
+turn audio when the recogniser is idle. A busy interval is skipped. An
+in-flight snapshot can finish before a queued final request starts, but its
+result is discarded once that turn stops. Snapshot failures are ignored.
+The full turn follows the existing final recognition path. At hangup the
+bridge ends the current turn immediately and waits up to five seconds for
+pending local transcripts.
+[Transcript polling](mcp.md#transcript-waits) exposes the latest provisional
+text separately from the final transcript. Use only completed transcripts
+for supervised handoff decisions and call records.
+
 ```ini
 COHERE_PORT=8895
 KOKORO_PORT=8894
