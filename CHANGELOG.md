@@ -5,7 +5,13 @@ minor versions may include breaking changes.
 
 ## Unreleased
 
-- Add optional local transcription and speech synthesis with OpenRouter text or an isolated Pi subscription companion. See [local speech](docs/local-speech.md) for the required setup and data boundaries.
+- Use [local Cohere and Kokoro](docs/local-speech.md) for live listen, answer screening, voicemail and post-transfer monitoring. Configure `COHERE_PORT` before using these features. Playback stays local.
+- OpenAI conversations now use one Realtime model. Caller transcripts require local recognition. Without it, the agent can still speak and use tools.
+
+- Add a [voice-call skill](skills/voice-call/SKILL.md) and operator guidance for supervised menus, per-attempt approval, progress updates and cancellation.
+- Add `preflight_call` for route and speech readiness, optional role-filtered waits in `get_call_transcript`, and `wait_for_human` for an approved cold transfer after manual menu navigation in listen mode.
+
+- Add outbound `call_mode` options for agent-free announcement playback and silent transcription. Conversation remains the default.
 
 - Add opt-in OpenAI Realtime voice accounts for conversational calls. xAI remains the default. OpenAI supports human-answer handoff and menu navigation, plus scripted disclosure, greetings, operator speech and voicemail with an optional local Kokoro renderer.
 

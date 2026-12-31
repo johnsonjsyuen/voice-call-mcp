@@ -10,7 +10,7 @@ Optional webhooks notify your agent about events such as incoming calls and voic
 
 What it does:
 
-- **Outbound calls** from an MCP tool (`make_call`), with an objective, minimal context and a duration limit.
+- **Outbound calls** via `make_call` support [conversation, announcement playback and silent transcription](docs/mcp.md#outbound-call-modes).
 - **Inbound calls** from an extension, landline or mobile gateway can ring a phone, go to voicemail or reach the assistant.
 - **[Call routing](docs/dashboard.md#configuration)** by line, schedule and caller. Preview how a rule handles a call before applying it.
 - **Caller screening** lets trusted numbers and [expected callers](docs/dashboard.md#everyday-use) through.
@@ -50,7 +50,7 @@ flowchart LR
 3. In **Settings → Phone server/PBX**, choose **Create phone server** to run Asterisk alongside the app or **Connect existing phone server** to use your own.
 4. Add your devices under **Extensions** and **Gateways**, then review and apply the changes under **Phone server/PBX**.
 
-The [installation guide](docs/installation.md) covers downloads, restoring data, updates and removal. Live voice calls need an API key from your voice provider. [Code signing policy](docs/code-signing.md)
+The [installation guide](docs/installation.md) covers downloads, restoring data, updates and removal. Active agents need a voice provider key. [Local speech](docs/local-speech.md) supports listen, playback and voicemail without an agent key. [Code signing policy](docs/code-signing.md)
 
 ## Dashboard
 
@@ -127,6 +127,12 @@ The voice agent talks to strangers, so it gets as little as possible:
 Other clients (Cursor, Claude Code, VS Code, anything that speaks Streamable HTTP): copy a template from
 [`resources/`](resources/README.md). Claude Desktop and other stdio-only clients use the bundled
 [stdio wrapper](docs/setup.md#stdio-clients-claude-desktop) (`bridge/src/stdio.ts`), which forwards to the HTTP server.
+
+For clients that support agent skills, copy the [voice-call folder](skills/voice-call/SKILL.md)
+into the client's skills directory. For example, from the repository root, run
+`mkdir -p ~/.agents/skills && cp -R skills/voice-call ~/.agents/skills/` for a first install.
+Reload the client to discover the skill. It guides menu navigation, hold updates and transfers.
+The client still needs a configured MCP connection and permission for each action.
 
 Details: [docs/setup.md](docs/setup.md#7-connect-grok-bot-or-another-mcp-client) and [docs/mcp.md](docs/mcp.md).
 

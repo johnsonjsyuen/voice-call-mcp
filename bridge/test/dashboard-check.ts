@@ -107,6 +107,8 @@ async function post(action: string, params = {}, source = browserOrigin) {
 let live: WebSocket | undefined;
 try {
   assert.equal((await post('history')).status, 401);
+  assert.equal((await post('postCallInbox')).status,401);
+  assert.equal((await post('saveCallReview',{id:'test',disposition:'reviewed'})).status,401);
   assert.match(String((await once(socket(), 'error'))[0]), /403/);
   assert.equal((await post('login', { password: process.env.MCP_TOKEN })).status, 401);
   const login = await post('login', { password });
@@ -219,6 +221,56 @@ try {
   assert(gatewayCalls.rows.every((row:{gateway:string})=>row.gateway==='android'));
   assert.equal((await (await post('status')).json()).hourly.reduce((a:number,b:number) => a+b),29);
   assert.equal((await post('history',{sort:'unexpected'})).status,400);
+  const reviews = async () => (await post('postCallInbox')).json();
+  const decide = (id:string,disposition='reviewed') => post('saveCallReview',{id,disposition});
+  const item = { id:'review-0', direction:'outbound' as const, status:'completed' as const,
+    createdAt:new Date(Date.now()-3*86400000).toISOString(), outcome:'confirmed', summary:'Booked',
+    followUps:['Check the date','Bring a map'], contact:'private note', conversationContext:'private context',
+    transcript:[{role:'caller' as const,text:'private speech',t:new Date().toISOString()}] };
+  writeCall(db,{...item,id:'review-active',status:'answered'},null);
+  writeCall(db,item,null);
+  writeCall(db,item,null);
+  const pendingReviews = await reviews();
+  assert.equal(pendingReviews.rows.length,1);
+  assert.equal(pendingReviews.rows[0].followUp,'Check the date');
+  assert.equal(pendingReviews.rows[0].total,2);
+  assert.equal(pendingReviews.rows[0].outcome,'confirmed');
+  assert.equal(pendingReviews.rows[0].summary,'Booked');
+  assert.doesNotMatch(JSON.stringify(pendingReviews),/private|Bring a map/);
+  assert.equal((await decide('review-active')).status,400);
+  assert.equal((await decide(item.id,'execute')).status,400);
+  assert.equal((await post('saveCallReview',{id:item.id,disposition:'reviewed',command:'test'})).status,400);
+  assert.equal((await post('saveCallReview',{id:item.id,disposition:'reviewed'},'https://invalid.example')).status,403);
+  const race = await Promise.all([decide(item.id),decide(item.id,'dismissed')]);
+  assert.deepEqual(race.map(r=>r.status).sort(),[200,400]);
+  const winner = (await race.find(r=>r.ok)!.json()).disposition;
+  assert.equal((await decide(item.id,winner)).status,200);
+  writeCall(db,item,null);
+  assert.equal((await reviews()).rows.length,0);
+  // The smallest ID is newest. The other 25 share a timestamp and sort by descending ID.
+  const reviewIds = Array.from({length:26},(_,i) => 'review-'+String(i+1).padStart(2,'0'));
+  const newest = reviewIds[0]!;
+  const later = new Date(Date.parse(item.createdAt)+1000).toISOString();
+  for (const id of reviewIds) writeCall(db,{...item,id,createdAt:id===newest ? later : item.createdAt},null);
+  const tied = reviewIds.slice(1).reverse();
+  const rowId = (row:{id:string}) => row.id;
+  const batch = await reviews();
+  assert.deepEqual(batch.rows.map(rowId),[newest,...tied.slice(0,24)]);
+  assert.equal(batch.more,true);
+  assert.equal((await decide(newest,'dismissed')).status,200);
+  const refilled = await reviews();
+  assert.deepEqual(refilled.rows.map(rowId),tied); // review-02 was previously below the cutoff.
+  assert.equal(refilled.more,false);
+  db.prepare('DELETE FROM calls WHERE id=?').run(newest);
+  assert.equal((await decide(newest,'dismissed')).status,400);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM call_reviews').get()?.n,1);
+  assert.equal((await post('saveRetentionPolicy',{historyDays:null,contentDays:2})).status,200);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM call_reviews').get()?.n,0);
+  writeCall(db,item,null);
+  assert.equal((await reviews()).rows.length,0);
+  assert.equal((await decide(item.id,winner)).status,400);
+  assert.equal((await post('saveRetentionPolicy',{historyDays:null,contentDays:null})).status,200);
+  db.exec("DELETE FROM calls WHERE id LIKE 'review-%'");
   const voicemailRecord = { id:'call_20261220120100_abc123', createdAt:new Date().toISOString(), direction:'inbound' as const,
     status:'completed' as const, remoteParty:'1003', voicemail:true, outcome:'voicemail', summary:'Private test detail',
     transcript:[{role:'assistant' as const, text:'Leave a message', t:new Date().toISOString()},

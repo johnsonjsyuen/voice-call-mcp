@@ -4,6 +4,7 @@ import type { CallStore } from './call-store.ts';
 import { BUSY_CAUSES, NOANSWER_CAUSES, type CallEvent, type Runtime, type HandoffInfo, type HandoffState } from './call-types.ts';
 import { assertHandoffModeAllowed, config, log, transfersEnabled, type HandoffMode } from './config.ts';
 import { fireHandoffUnansweredWebhook, formatOwnerTime } from './operator.ts';
+import { LocalAsr } from './local-asr.ts';
 import { maintenanceLocked } from './maintenance.ts';
 
 const nowIso = () => new Date().toISOString();
@@ -33,15 +34,20 @@ export class Handoffs {
   // is originated into Stasis and joins the agent in the main bridge. warm/monitored: the agent briefs them, then the
   // remote party is moved back in. cold: moved back in as soon as they answer. warm/cold: the agent's media leg and
   // realtime session are then dropped. monitored: her media leg is muted at Asterisk (direction=in) and her
-  // output is discarded/cancelled in the bridge, but she keeps receiving audio for the transcript.
+  // live session closes before local recognition takes over.
   checkHandoff(rt: Runtime, p: { mode?: HandoffMode; by?: 'agent' | 'operator'; humanAnswer?: boolean } = {}): Exclude<HandoffMode, 'off'> {
     if (maintenanceLocked()) throw new Error('Bridge is paused for an update.');
     if (!transfersEnabled()) throw new Error('Transfers are disabled by HANDOFF_ALLOWED_MODES.');
-    if (rt.script || ((rt.rec.decision?.provider ?? config.voiceProvider)!=='xai' && !p.humanAnswer && (!rt.disclosed || rt.greetingChoices || rt.rec.endReason)))
+    if (rt.script || (rt.rec.decision?.provider==='openai' && !p.humanAnswer && (!rt.disclosed || rt.greetingChoices || rt.rec.endReason)))
       throw new Error('Wait for the opening and scripted speech to finish.');
+    if (rt.humanWait) throw new Error('Cancel pending human detection before transferring.');
     if (rt.outboundAnswer?.active && !p.humanAnswer) throw new Error('The outbound answer is still being handled.');
     const m = p.mode ?? rt.rec.handoffMode ?? 'off';
     if (rt.ended || rt.ending || rt.rec.status !== 'answered' || rt.aiDetached) throw new Error(`Call ${rt.rec.id} is not answered/active.`);
+    if (rt.rec.callMode === 'listen' || rt.rec.callMode === 'playback') {
+      if (!rt.openingComplete || rt.rec.endReason || rt.handoff?.transcriptionPaused) throw new Error('Wait for the opening to finish.');
+      if (m !== 'cold' || rt.rec.remoteParty === config.handoffTarget) throw new Error('Only cold transfer to another phone is available.');
+    }
     if (m === 'off') throw new Error('Handoff is off for this call.');
     if (p.by === 'operator' || p.humanAnswer) assertHandoffModeAllowed(m);
     if (rt.rec.calleeIsOwner) throw new Error(`The other party is ${config.ownerName} themselves.`);
@@ -55,6 +61,10 @@ export class Handoffs {
   async handoff(rt: Runtime, p: { mode?: HandoffMode; brief?: string }): Promise<HandoffInfo> {
     if (rt.script && !await rt.script.done) throw new Error('Script playback was not confirmed.');
     this.checkHandoff(rt, { mode: p.mode, by: 'operator' });
+    if (rt.rec.callMode === 'listen') {
+      await this.startHandoff(rt, {mode:'cold', by:'operator'});
+      return rt.rec.handoff!;
+    }
     this.host.operatorMessage(rt, `${config.ownerName} is taking over this call. Tell the other person in one short sentence that you're putting them through to them and ask them to hold. Say nothing else and do not call any tool.`);
     this.host.requestResponse(rt);
     const started = this.startHandoff(rt, { mode: p.mode, brief: p.brief, by: 'operator' });
@@ -88,6 +98,7 @@ export class Handoffs {
 
   /** The owner's existing leg can become a handoff. Missing this call never interrupts the agent. */
   async startListening(rt: Runtime): Promise<'ringing' | 'listening'> {
+    if (rt.rec.callMode === 'playback' || rt.rec.callMode === 'listen') throw new Error('Live listening invitations require conversation mode.');
     if (!config.liveListen || !config.handoffTarget) throw new Error('Live listening is disabled.');
     if (maintenanceLocked()) throw new Error('Bridge is paused for an update.');
     if (!this.host.ari.connected || !rt.bridgeId || !rt.mediaChannelId || rt.rec.status !== 'answered' ||
@@ -95,7 +106,7 @@ export class Handoffs {
         rt.handoff || rt.rec.handoff || rt.rec.calleeIsOwner || rt.rec.remoteParty === config.handoffTarget) {
       throw new Error('Live listening is unavailable for this call.');
     }
-    if (rt.script || ((rt.rec.decision?.provider ?? config.voiceProvider)!=='xai' && !rt.disclosed)) throw new Error('Wait for scripted speech to finish.');
+    if (rt.script || (rt.rec.decision?.provider==='openai' && !rt.disclosed)) throw new Error('Wait for scripted speech to finish.');
     if (rt.listenerRequested) throw new Error('A live-listening invitation was already sent for this call.');
     rt.listenerRequested = true;
     const h: NonNullable<Runtime['handoff']> = { ownerChannelId: `listen-${rt.rec.id}`, listener: 'ringing' };
@@ -173,16 +184,22 @@ export class Handoffs {
     return true;
   }
 
-  async startHandoff(rt: Runtime, p: { mode?: HandoffMode; brief?: string; by: 'agent' | 'operator'; humanAnswer?: boolean }): Promise<void> {
+  async startHandoff(rt: Runtime, p: {
+    mode?: HandoffMode; brief?: string; by: 'agent' | 'operator'; humanAnswer?: boolean;
+    canDial?: () => boolean;
+  }): Promise<void> {
     const rec = rt.rec;
     const mode = this.checkHandoff(rt, p);
     const h: NonNullable<Runtime['handoff']> = rt.handoff?.listener ? rt.handoff : { ownerChannelId: `owner-${rec.id}-${Date.now().toString(36)}` };
     rt.handoff = h;
+    // The owner joins the media bridge before the caller reconnects. Stop
+    // transcription now so no private audio reaches the provider during setup.
+    h.transcriptionPaused = rec.callMode === 'listen';
     h.humanAnswer = p.humanAnswer;
     rec.handoff = { mode, state: 'ringing', requestedBy: p.by, target: config.handoffTarget, brief: p.brief || undefined, requestedAt: nowIso() };
     this.host.records.addTranscript(rt, 'event', `Handoff (${mode}) to ${config.ownerName} requested by ${p.by === 'agent' ? config.agentName : 'the operator'}${p.brief ? `: ${p.brief}` : ''}`);
     this.emitHandoff(rt, 'ringing');
-    if (!h.humanAnswer) await this.waitForQuiet(rt);
+    if (!h.humanAnswer && rec.callMode !== 'playback' && rec.callMode !== 'listen') await this.waitForQuiet(rt);
     if (rt.ended || rec.handoff.state !== 'ringing') return;
     if (maintenanceLocked()) {
       await this.failHandoff(rt, 'unavailable');
@@ -196,10 +213,19 @@ export class Handoffs {
           return;
         }
       } else if (!await this.holdCaller(rt, h)) return;
+      // The owner may have stopped the call while the PBX was setting up hold.
+      if (rt.ended || rt.ending || rt.rec.endReason) return;
       if (h.listener) {
         if (h.ownerGone) await this.failHandoff(rt, 'unavailable');
         else if (h.listener === 'listening') await this.ownerReady(rt);
         return; // If still ringing, onOwnerAnswered will finish the transfer.
+      }
+      // Holding the caller takes several async PBX operations. An armed
+      // transfer's client may have lost access since the greeting was detected.
+      if (p.canDial && !p.canDial()) {
+        h.ownerGone = true; // No owner leg was originated.
+        await this.failHandoff(rt, 'access_revoked');
+        return;
       }
       await this.dialOwner(rt);
     } catch (e: any) {
@@ -207,7 +233,7 @@ export class Handoffs {
       if (rt.handoff === h && !rec.handoff.answeredAt) await this.failHandoff(rt, 'unavailable');
       return;
     }
-    if (h.humanAnswer && (rt.ended || h.ownerGone || rt.handoff !== h)) {
+    if ((h.humanAnswer || rec.callMode === 'listen') && (rt.ended || rec.endReason || h.ownerGone || rt.handoff !== h)) {
       await this.host.ari.hangup(h.ownerChannelId).catch(() => undefined);
       return;
     }
@@ -343,8 +369,21 @@ export class Handoffs {
       void playChannelTone(this.host.ari, h.ownerChannelId, 'connect').catch(() => log('calls', `${rt.rec.id} handoff tone unavailable`));
     }
     if (info.mode === 'monitored') {
-      this.host.operatorMessage(rt, `${config.ownerName} is now talking to the other person. You are a silent monitor: say nothing at all and call no tools, whatever is said, until the call ends.`);
-      this.host.records.addTranscript(rt, 'event', `Connected ${config.ownerName} with the other party; ${config.agentName} monitoring silently (from here "caller" lines are both parties)`);
+      if (rt.rec.mode==='live') {
+        const monitor = rt.monitor = new LocalAsr();
+        rt.grok?.close();
+        monitor.on('event',event=>{
+          if (!rt.ended && !rt.aiDetached && event.type==='conversation.item.input_audio_transcription.completed')
+            this.host.records.addTranscript(rt,'caller',event.transcript);
+        });
+        const unavailable = () => this.detachAi(rt,'Local monitoring unavailable. The call continues without transcription.');
+        monitor.once('close',()=>void unavailable());
+        try { await monitor.connect(); } catch { return unavailable(); }
+        if (rt.ended || rt.aiDetached) return;
+      } else {
+        this.host.operatorMessage(rt, 'Monitor silently without using tools.');
+      }
+      this.host.records.addTranscript(rt, 'event', 'Monitoring connected call. Caller lines include both parties.');
       rt.timers.push(setTimeout(() => void this.detachAi(rt, 'Monitoring time limit reached; call continues without the AI'), config.handoffMonitorMaxSec * 1000));
     } else {
       await this.detachAi(rt, `Connected ${config.ownerName} with the other party; ${config.agentName} left the call`);
@@ -359,6 +398,7 @@ export class Handoffs {
     rt.muted = true;
     if (rt.rec.handoff?.mode === 'monitored') rt.rec.handoff.monitoringEndedAt = nowIso();
     this.host.records.addTranscript(rt, 'event', note);
+    rt.monitor?.close();
     rt.grok?.close();
     rt.media?.close();
     if (rt.mediaChannelId) await this.host.ari.hangup(rt.mediaChannelId).catch(() => undefined);
@@ -403,7 +443,7 @@ export class Handoffs {
     info.failedReason = reason;
     // A private turn may still be streaming. Never reuse that session
     // with the caller if the owner drops or isolation cannot be confirmed.
-    if (wasBriefing || h.connecting) {
+    if (wasBriefing || h.connecting || (h.transcriptionPaused && info.answeredAt)) {
       rt.ending = true;
       rt.muted = true;
       rt.media?.flush();
@@ -419,12 +459,34 @@ export class Handoffs {
       await this.host.ari.removeFromBridge(h.holdBridgeId, rt.callerChannelId!).catch(() => undefined);
       void this.host.ari.destroyBridge(h.holdBridgeId).catch(() => undefined);
       h.holdBridgeId = undefined;
-      await this.host.ari.addToBridge(rt.bridgeId!, rt.callerChannelId!).catch((e) => log('calls', `${rt.rec.id} return from hold: ${e.message}`));
+      try {
+        await this.host.ari.addToBridge(rt.bridgeId!, rt.callerChannelId!);
+      } catch (e:any) {
+        if (h.transcriptionPaused) {
+          rt.ending = true;
+          rt.rec.endReason ??= 'handoff_interrupted';
+          this.emitHandoff(rt, 'failed', {reason});
+          await this.host.hangupCaller(rt);
+          return;
+        }
+        log('calls', `${rt.rec.id} return from hold: ${e.message}`);
+      }
     }
     if (h.humanAnswer) {
       await this.stopWaitAudio(rt.callerChannelId!, 'channels').catch(() => undefined);
       rt.rec.outcome ??= 'handoff_unanswered';
       rt.rec.summary ??= 'The owner could not take the call.';
+    }
+    if (rt.rec.callMode === 'playback' || rt.rec.callMode === 'listen') {
+      h.transcriptionPaused = false;
+      this.host.records.addTranscript(rt, 'event', `Cold transfer failed (${reason})`);
+      this.emitHandoff(rt, 'failed', {reason});
+      if (rt.rec.callMode === 'playback') {
+        rt.rec.endReason ??= 'handoff_failed';
+        rt.ending = true;
+        await this.host.hangupCaller(rt);
+      }
+      return;
     }
     this.host.records.addTranscript(rt, 'event', `Handoff to ${config.ownerName} failed (${reason}); other party back with ${config.agentName}`);
     this.emitHandoff(rt, 'failed', { reason });
@@ -449,7 +511,7 @@ export class Handoffs {
   /** handoff_unanswered: call-webhook POST (wakes Call Operator) + MCP event, same path as missed_call_screened. */
   sendHandoffUnanswered(rt: Runtime): void {
     const r = rt.rec, info = r.handoff;
-    if (info?.state !== 'failed' || info.messageSentAt) return;
+    if (info?.state !== 'failed' || info.failedReason === 'access_revoked' || info.messageSentAt) return;
     info.messageSentAt = nowIso();
     fireHandoffUnansweredWebhook({
       type: 'handoff_unanswered', call_id: r.id, direction: r.direction, remote_party: r.remoteParty, remote_name: r.callerInfo?.name ?? null,

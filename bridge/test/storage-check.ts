@@ -31,12 +31,19 @@ fresh.exec('PRAGMA max_page_count=100');
 migrate(fresh);
 assert.equal(fresh.prepare('SELECT COUNT(*) AS n FROM calls').get()?.n, 0);
 const { pruneHistory, recordDelivery, recordEvent, retentionPolicy, writeCall, writeQuestion } = await import('../src/history-schema.ts');
+// Reconstruct schema 8 before writing history. Schema 9 only adds call_reviews.
+const manifest = JSON.parse(fs.readFileSync(new URL('../update-compat.json',import.meta.url),'utf8'));
+assert.equal(fresh.prepare('PRAGMA user_version').get()?.user_version,manifest.schema);
+assert.ok(manifest.compatible_from.includes(8));
+assert.ok(manifest.automatic_from.includes(manifest.schema));
+fresh.exec('DROP TABLE call_reviews; PRAGMA user_version=8');
 const historicalId = 'call_20261201090000_abcdef';
 const started = '2026-12-01T09:00:00.000Z';
 const ended = '2026-12-01T09:01:10.000Z';
 writeCall(fresh,{
   id:historicalId,createdAt:started,answeredAt:'2026-12-01T09:00:10.000Z',endedAt:ended,direction:'outbound',status:'completed',
   destination:'+12025550100',gateway:'line-1',objective:'Synthetic private objective',summary:'Synthetic private summary',
+  outcome:'confirmed',followUps:['Check the date'],
   instructions:'Synthetic private instruction',conversationContext:'Synthetic private context',
   carrierRate:{currency:'GBP',prefix:'+1',perMinute:0.18},aiSeconds:45,textItems:2,
   decision:{versionId:'version-1',gatewayName:'Desk gateway',recipientId:'notify-1',provider:'xai',model:'example',voice:'example'},
@@ -50,6 +57,18 @@ recordEvent(fresh,{seq:4,at:ended,type:'call_ended',status:'completed',call_id:h
 recordDelivery(fresh,{callId:historicalId,agentId:'notify-1',eventType:'call_ended',status:'delivered',attemptedAt:ended,
   includedTranscript:true,httpStatus:200});
 const record = () => JSON.parse(String(fresh.prepare('SELECT record FROM calls WHERE id=?').get(historicalId)?.record));
+const beforeUpgrade = record();
+assert.equal(beforeUpgrade.outcome,'confirmed');
+assert.deepEqual(beforeUpgrade.followUps,['Check the date']);
+assert.equal(fresh.prepare('PRAGMA user_version').get()?.user_version,8);
+migrate(fresh);
+assert.equal(fresh.prepare('PRAGMA user_version').get()?.user_version,manifest.schema);
+assert.deepEqual(record(),beforeUpgrade);
+assert.equal(fresh.prepare('SELECT count(*) AS n FROM call_reviews').get()?.n,0);
+fresh.prepare('INSERT INTO call_reviews(call_id,disposition) VALUES (?,?)').run(historicalId,'reviewed');
+migrate(fresh);
+assert.equal(fresh.prepare('SELECT disposition FROM call_reviews WHERE call_id=?').get(historicalId)?.disposition,'reviewed');
+assert.deepEqual(fresh.prepare('PRAGMA foreign_key_check').all(),[]);
 assert.deepEqual(record().transcript.map((turn:{text:string}) => turn.text),['Synthetic private transcript','Keypad input']);
 assert.equal(fresh.prepare("SELECT amount_micros FROM call_costs WHERE kind='carrier'").get()?.amount_micros,180000);
 assert.equal(fresh.prepare('SELECT count(*) AS n FROM deliveries').get()?.n,1);
@@ -64,6 +83,7 @@ assert.equal(record().decision.gatewayName,'Desk gateway');
 assert.equal(record().decision.versionId,'version-1');
 assert.equal(fresh.prepare('SELECT count(*) AS n FROM questions').get()?.n,0);
 assert.equal(fresh.prepare('SELECT count(*) AS n FROM call_content').get()?.n,0);
+assert.equal(fresh.prepare('SELECT count(*) AS n FROM call_reviews').get()?.n,0);
 assert.equal(fresh.prepare('SELECT count(*) AS n FROM deliveries').get()?.n,1);
 assert.doesNotMatch(JSON.stringify(fresh.prepare('SELECT * FROM call_events').all()),/Synthetic private/);
 fresh.exec('UPDATE retention_policy SET history_days=8');

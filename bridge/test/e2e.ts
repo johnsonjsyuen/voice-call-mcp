@@ -1,6 +1,8 @@
 // End-to-end test: MCP client -> bridge -> Asterisk -> SIP test UA (as 1003),
 // with the mock Grok realtime server standing in for xAI. No API key needed.
 //   cd bridge && node test/e2e.ts
+import { mkdirSync, writeFileSync, unlinkSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { SipUA, loadEnv } from './sip-ua.ts';
@@ -304,6 +306,47 @@ async function runScenarios(ua: SipUA, status: any): Promise<void> {
       check('voicemail saves the caller message after hangup', saved?.outcome === 'voicemail' &&
         saved.transcript?.some((entry: any) => entry.role === 'caller' && entry.text.includes('400 Hz')));
     }
+  }
+
+  // The production image fixture has a disposable /data shared with this client.
+  if (process.env.TEST_CALL_MODES === '1') {
+    ua.answerMode = {delayMs:300};
+    const recording_id = randomUUID();
+    const file = '/data/recordings/'+recording_id+'.ulaw';
+    mkdirSync('/data/recordings',{recursive:true});
+    writeFileSync(file,tone(800,1600),{flag:'wx'});
+    try {
+      for (const call_mode of ['playback','listen']) {
+        await sleep(500);
+        const dial = await tool('make_call',{destination:'1003',objective:'Synthetic audio',confirm:true,
+          call_mode,recording_id:call_mode==='playback' ? recording_id : undefined,maximum_duration:15});
+        if (dial.isError) throw new Error('Mock mode call failed: '+dial.text);
+        const call_id = dial.data.call_id;
+        await ua.waitFor('established',10000);
+        const phone = rtp();
+        const start = Date.now();
+        await sleep(350);
+        phone.play(tone(400,800));
+        if (call_mode === 'playback') {
+          const ended = await ua.waitFor('ended',8000);
+          const result = await waitUntil(async ()=>{
+            const r = (await tool('get_call_result',{call_id})).data;
+            return r?.status === 'completed' && r;
+          },3000);
+          check('playback delivers the clip over SIP despite speech and hangs up without AI',
+            ended === 'remote-bye' && phone.heard(800,start).frames >= 65 &&
+            result?.outcome === 'playback_complete' && result.ai_session_seconds === 0);
+        } else {
+          const heard = await waitUntil(async ()=>(await tool('get_call_transcript',{call_id})).data?.entries
+            .some((entry:any)=>entry.role==='caller' && entry.text.includes('400 Hz')),5000);
+          await sleep(1000);
+          check('listen transcribes SIP speech without sending a reply',!!heard && !phone.lastEnergyAt());
+          await ua.hangup();
+          check('listen closes after draining final transcripts',!!await waitUntil(async () =>
+            (await tool('get_call_status',{call_id})).data?.status === 'completed',5000));
+        }
+      }
+    } finally { unlinkSync(file); }
   }
 
   // ---- busy

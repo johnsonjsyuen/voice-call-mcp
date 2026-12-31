@@ -54,17 +54,21 @@ const services: PbxServices = {
   checkAudio:testPbxAudio,
 };
 
+export function pbxConnected(ari:Ari, manager = managerStatus()) {
+  const relayReady = !isManagedPbx() || (manager?.connected === true && manager.pbx.state==='running');
+  return ari.connected && relayReady && !ari.revisionMismatch;
+}
+
 export function pbxStatus(ari:Ari, svc:PbxServices = services) {
   const manager = managedInstaller() ? svc.manager() : undefined;
   const mode = isManagedPbx() ? 'managed' : detachedManagedPbx() ? 'detached' : config.ariPassword ? 'external' : 'none';
-  const relayReady = mode!=='managed' || (manager?.connected === true && manager.pbx.state==='running');
   const pending = managedInstaller() && (!!readManagedPbxTransition(config.dataDir) || pendingManagedPbxRemoval(config.dataDir));
   return {
     available:managedInstaller(), managerConnected:manager?.connected === true,
     managerState:manager?.pbx.state ?? 'absent', mode, recoveryPending:pending,
     address:process.env.HOST_LAN_IP || '', suggestedAddress:manager?.address || '', mediaPort:manager?.mediaPort,
     version:mode === 'managed' ? manager?.pbx.version || '' : '',
-    connected:ari.connected && relayReady && !ari.revisionMismatch, revisionMismatch:ari.revisionMismatch, revision:phoneId(), renderRevision:renderId(),
+    connected:pbxConnected(ari,manager), revisionMismatch:ari.revisionMismatch, revision:phoneId(), renderRevision:renderId(),
     operation:progress, audioCheckedAt:lastAudioCheck?.render === renderId() ? lastAudioCheck.at : undefined,
   };
 }

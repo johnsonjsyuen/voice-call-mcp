@@ -1,5 +1,8 @@
+import { lineHealth, readEndpoints } from '../line-health.ts';
+import type { AndroidGateway } from '../android-gateway.ts';
 import { applyPhones, PhoneSetupError } from './install.ts';
 import { z } from 'zod';
+import { postCallInbox, saveCallReview } from './history.ts';
 import { historyRequest, history, unreadVoicemails, saveVoicemailRead, aliases, directoryIndex, retentionPolicy, saveRetentionPolicy } from './history.ts';
 import { checkUpdates, lastUpdateCheck, updateTrack } from './updates.ts';
 import type { Ari } from '../ari.ts';
@@ -39,6 +42,9 @@ const request = z.discriminatedUnion('action', [
     user:string.max(80),controlPassword:string.max(160),mediaPassword:string.max(160),confirm:z.boolean().optional(),version:deploymentVersion}),
   z.strictObject({action:z.literal('removeManagedPbx'),confirm:z.boolean()}),
   historyRequest, libraryEdit,
+  z.strictObject({ action:z.literal('postCallInbox') }),
+  z.strictObject({ action:z.literal('saveCallReview'), id, disposition:z.enum(['reviewed','dismissed']) }),
+  z.strictObject({action:z.literal('previewCall'),destination:string.max(40),profileId:string.max(60).optional()}),
   z.strictObject({ action:z.literal('saveVoicemailRead'), id, read:z.boolean() }),
   z.object({ action:z.literal('retentionPolicy') }),
   z.object({ action:z.literal('saveRetentionPolicy'), historyDays:retainedDays, contentDays:retainedDays }),
@@ -100,13 +106,13 @@ function edit<T>(work: () => T): T {
   }
 }
 
-export function adminApi(calls: CallManager, ari: Ari) {
+export function adminApi(calls: CallManager, ari: Ari, android?:AndroidGateway) {
   let devices: { id: string; state: string; channels: number }[] = [];
   let refreshed: number | null = null;
 
   return async (input: unknown) => {
     const data = request.parse(input);
-    if (maintenanceLocked() && ['applyPhones','saveProfile','activatePreferences', 'discardDeployment', 'discardPendingSetting', 'expectCall', 'editContact', 'renameDevice', 'checkUpdates', 'saveContact', 'deleteContact', 'suggestion', 'closeTask', 'savePrompt', 'saveSettings', 'saveEquipment', 'saveRetentionPolicy', 'saveVoicemailRead'].includes(data.action)) {
+    if (maintenanceLocked() && ['applyPhones','saveProfile','activatePreferences', 'discardDeployment', 'discardPendingSetting', 'expectCall', 'editContact', 'renameDevice', 'checkUpdates', 'saveContact', 'deleteContact', 'suggestion', 'closeTask', 'savePrompt', 'saveSettings', 'saveEquipment', 'saveRetentionPolicy', 'saveVoicemailRead','saveCallReview'].includes(data.action)) {
       throw new InvalidEdit('An update is in progress. Try saving again when it finishes.');
     }
     switch (data.action) {
@@ -140,16 +146,15 @@ export function adminApi(calls: CallManager, ari: Ari) {
         return saveDocument('device-names', JSON.stringify(Object.fromEntries(names)));
       }
       case 'status': {
-        let stale = true;
-        if (ari.connected) {
-          try {
-            const list = z.array(z.object({ resource: string, state: string, channel_ids: z.array(string).default([]) }))
-              .parse(await ari.req('GET', '/endpoints/PJSIP'));
-            devices = list.map(item => ({ id: item.resource, state: item.state, channels: item.channel_ids.length }));
-            refreshed = Date.now();
-            stale = false;
-          } catch { /* Display the previous sample with its timestamp. */ }
+        const sample = await readEndpoints(ari);
+        const stale = !sample;
+        if (sample) {
+          devices = sample.map(d=>({...d,channels:d.channels ?? 0}));
+          refreshed = Date.now();
         }
+        let androidGateways;
+        try { androidGateways = android?.states(); }
+        catch { /* Keep PBX status available if gateway storage fails. */ }
         const counts = database().prepare(`SELECT count(*) AS total,
           count(*) FILTER (WHERE created_at >= ?) AS recent FROM calls`).get(new Date(Date.now() - 86400000).toISOString());
         const hourly = Array<number>(24).fill(0);
@@ -184,11 +189,12 @@ export function adminApi(calls: CallManager, ari: Ari) {
         // Keep the extension visible when two phones have similar names.
         const phoneNames = Object.fromEntries(system.extensions.map(e=>[e.number,e.name+' ('+e.number+')']));
         const gateways = system.gateways.map(({id,name,kind,endpoint,incoming,outgoing})=>{
-          const device = devices.find(d=>d.id === endpoint);
+          const device = sample?.find(d=>d.id === endpoint);
           return {id,name,kind,incoming,outgoing,state:device?.state,channels:device?.channels};
         });
         const pending = pendingEquipment(config.dataDir);
         return {
+          androidGateways, lineHealth:lineHealth(ari,calls,sample,androidGateways),
           pendingPbx:pending.pending || pendingPhoneSettings(), pendingPhones:pending.extensions,
           revisionMismatch:ari.revisionMismatch, draftRoutes:!!draft?.system, devices:phones, deviceNames, phoneNames, gateways, aliases: names, dateFormat:config.dateFormat, track: updateTrack(), refreshed, stale, connected: ari.connected, mode: config.mode, agent: config.agentName,
           maintenance: maintenanceLocked(), update: lastUpdateCheck(),
@@ -197,6 +203,11 @@ export function adminApi(calls: CallManager, ari: Ari) {
           routes: system.gateways.filter(g=>g.incoming).map(g=>({ ...routeView(draft ?? active,g.id,new Date()), name:g.name })),
         };
       }
+      case 'postCallInbox': return postCallInbox();
+      case 'saveCallReview': return edit(() => saveCallReview(data.id,data.disposition));
+      case 'previewCall':
+        try { return calls.previewCall({destination:data.destination,profileId:data.profileId,objective:''}); }
+        catch { throw new InvalidEdit('Check the destination, dialling permissions and assistant settings.'); }
       case 'history': return history(data);
       case 'saveVoicemailRead': return edit(() => saveVoicemailRead(data.id, data.read));
       case 'retentionPolicy': return retentionPolicy();

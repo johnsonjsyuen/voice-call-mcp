@@ -41,9 +41,9 @@ const defaults: Record<string, string> = {
 };
 
 const managedKeys = () => readDocument<string[]>('dashboard-keys') ?? [];
-const voiceSecret = (key:string) => key==='XAI_API_KEY' || key==='OPENAI_API_KEY' || key==='OPENROUTER_API_KEY';
+const voiceSecret = (key:string) => key==='XAI_API_KEY' || key==='OPENAI_API_KEY';
 function saveVoiceSecret(key:string,value:string) {
-  const id = key==='OPENROUTER_API_KEY' ? 'openrouter' : key==='OPENAI_API_KEY' ? 'openai' : 'shared';
+  const id = key==='OPENAI_API_KEY' ? 'openai' : 'shared';
   database().prepare('INSERT OR REPLACE INTO voice_keys.credentials VALUES (?,?,?)').run(id,id,value);
 }
 const phoneChange = (key:string) => phoneSettings.has(key) || settingKeys.has(key) || voiceSecret(key);
@@ -79,7 +79,6 @@ const undoVersion = (key:string,draft:Draft,env:NodeJS.ProcessEnv) => createHmac
 
 function effective(saved: Record<string, string>) {
   const env = { ...saved, ...process.env };
-  env.OPENROUTER_API_KEY = sharedVoiceKey(database(),'openrouter') ?? process.env.OPENROUTER_API_KEY;
   env.OPENAI_API_KEY = sharedVoiceKey(database(),'openai') ?? process.env.OPENAI_API_KEY;
   env.XAI_API_KEY = sharedVoiceKey(database()) ?? process.env.XAI_API_KEY;
   for (const key of managedKeys()) if (settingKeys.has(key) && key in saved) env[key] = saved[key];
@@ -96,7 +95,7 @@ export function settingsView() {
     const { key, options } = field;
     const live = env[key] ?? (key === 'INBOUND_SCREENING' ? env.INBOUND_LANDLINE_SCREENING : undefined);
     const source = managed.includes(key) ? 'sqlite' : process.env[key] !== undefined ? 'environment' : saved[key] !== undefined ? 'sqlite' : 'default';
-    const pending = key in changes || (voiceSecret(key) ? (live??'')!==(key==='OPENROUTER_API_KEY' ? config.routerKey : key==='OPENAI_API_KEY' ? config.openaiKey : config.xaiKey) : settingKeys.has(key) && live !== loadedPreference(key));
+    const pending = key in changes || (voiceSecret(key) ? (live??'')!==(key==='OPENAI_API_KEY' ? config.openaiKey : config.xaiKey) : settingKeys.has(key) && live !== loadedPreference(key));
     const raw = changes[key] ?? live ?? saved[key];
     const fallback = defaults[key] ?? (options?.[0] === 'true' ? 'false' : options?.[0] ?? '');
     let value = raw ?? fallback;
@@ -328,7 +327,7 @@ function updateDraft(write: () => Draft) {
 }
 
 export function reloadPreferences() {
-  applySettings(preferences(), managedKeys(),sharedVoiceKey(database()),sharedVoiceKey(database(),'openai'),sharedVoiceKey(database(),'openrouter'));
+  applySettings(preferences(), managedKeys(),sharedVoiceKey(database()),sharedVoiceKey(database(),'openai'));
 }
 
 export function activatePreferences() {

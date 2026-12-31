@@ -11,18 +11,7 @@ export const voiceCatalog = {
     name:'OpenAI Realtime', model:'gpt-realtime-2.1-mini', voice:'marin',
     voices:'marin cedar alloy ash ballad coral echo sage shimmer verse'.split(' '),
   },
-  local: {
-    name:'Local speech · OpenRouter', model:'google/gemini-3.1-flash-lite', voice:'kokoro', voices:['kokoro'],
-  },
-  'local-pi': {
-    name:'Local speech · Pi subscription', model:'gpt-6-astra', voice:'kokoro', voices:['kokoro'],
-  },
 };
-
-export const isLocal = (id?:string):id is 'local'|'local-pi' => id==='local' || id==='local-pi';
-export function voiceKeyName(id?:string) {
-  return id==='local-pi' ? undefined : id==='local' ? 'OPENROUTER_API_KEY' : id==='openai' ? 'OPENAI_API_KEY' : 'XAI_API_KEY';
-}
 
 export function validateOpenAI(model:string,voice:string) {
   if (!/^gpt-realtime[\w.-]*$/.test(model) || !voiceCatalog.openai.voices.includes(voice))

@@ -72,6 +72,7 @@ try {
   assert.equal(startDashboard(calls, ari, { ...env, DASHBOARD_LAN_ENABLED: 'true', HOST_LAN_IP: '192.168.0.2' }), undefined);
   assert.equal(startDashboard(calls, ari, { ...env, DASHBOARD_DESKTOP: 'true' }), undefined);
   assert.equal(startDashboard(calls, ari, { ...env, DASHBOARD_ORIGIN: 'https://private.example' }), undefined);
+  assert.equal((await post('previewCall',{destination:'1001'})).status,401);
   assert.equal((await post('settings')).status, 401);
   assert.deepEqual(await (await post('dashboardSetup')).json(), { required:true });
   assert.equal((await post('setupPassword', { password:firstPassword, confirmation:firstPassword }, 'http://attacker.invalid')).status, 403);
@@ -121,6 +122,20 @@ try {
   assert.equal((await result(await rpc(token,'tools/call',{name:'get_call_transcript',arguments:{call_id:'synthetic'}}))).isError,true);
 
   const place = await (await post('createMcpClient', {name:'Call client', scopes:['calls:place']})).json();
+  const args = {destination:'1001',objective:''};
+  const transfer = await result(await rpc(place.token,'tools/call',{
+    name:'make_call',arguments:{...args,call_mode:'playback',recording_id:'synthetic',after_playback:'cold',confirm:true},
+  }));
+  assert.equal(transfer.isError,true);
+  assert.match(transfer.content[0].text,/calls:control/);
+  const plan = await result(await rpc(place.token,'tools/call',{name:'preview_call',arguments:args}));
+  const dashboardPlan = await (await post('previewCall',{destination:args.destination})).json();
+  assert.equal(dashboardPlan.stage,'plan');
+  assert.deepEqual(JSON.parse(plan.content[0].text),dashboardPlan);
+  assert.equal((await result(await rpc(token,'tools/call',{name:'preview_call',arguments:args}))).isError,true);
+  const overLimit = await result(await rpc(linked.token,'tools/call',{name:'preview_call',arguments:{...args,context_pack:'12345'}}));
+  assert.equal(overLimit.isError,true);
+  assert(!JSON.stringify(overLimit).includes('12345'));
   const denied = await result(await rpc(place.token,'tools/call',{
     name:'make_call', arguments:{destination:'1001',objective:'Synthetic approval check',confirm:false},
   }));

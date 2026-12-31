@@ -1,45 +1,57 @@
-# Local speech with a remote text model
+# Offline speech and agent routing
 
-This experimental mode keeps the Asterisk media path, transcription and speech synthesis on one trusted Linux host. It reuses the authenticated MCP server, call approval, dialling rules and Asterisk playback controls. It does not change SIM or landline routing. Leave the existing installation untouched while testing.
+## Routing decision
 
-| Shared voice setting | Text destination | Actions |
+Use the existing Node bridge and Asterisk PCMU stream for every mode. Only an
+active agent needs a remote speech model. The OpenAI agent uses its selected
+Realtime model directly for audio, replies and tools. Caller text comes from
+local Cohere when configured. The existing xAI agent remains a separate choice.
+There is no OpenRouter or Pi text service. See [routing rules](#implementation-contract)
+and [verification](#verification).
+
+## Implementation contract
+
+| Live operation | Speech path | Missing dependency or failure |
 |---|---|---|
-| `VOICE_PROVIDER=local` | [Gemini 3.1 Flash Lite](https://openrouter.ai/google/gemini-3.1-flash-lite) through OpenRouter, using only `OPENROUTER_API_KEY` | One validated bridge tool per completed turn |
-| `VOICE_PROVIDER=local-pi` | Pi 1.12.0 through ChatGPT sign-in, `openai-codex` and `gpt-6-astra` | Speech only. The independent MCP operator can still control the call. |
+| Listen, including wait for human | Loopback Cohere only, optional Kokoro for exact speech | Reject missing ASR before dial. Stop on ASR failure. Never start an agent. |
+| Playback | Local recording or Kokoro, then hang up or cold transfer | Require Kokoro for text or enabled disclosure. No ASR or model. |
+| Inbound voicemail | Kokoro greeting, local beep, then Cohere | Check ASR before the greeting. Stop on playback or recognition failure. |
+| Outbound screening | Cohere plus bridge answer and menu rules, Kokoro for scripted voicemail | Reject missing ASR. A likely human can start the authorised agent or handoff. No model classification. Recognition loss during screening or ringing ends the attempt. |
+| OpenAI conversation | One Realtime model, optional parallel Cohere caller transcript | Reject missing agent key. Without COHERE_PORT, caller text is unavailable. Never request cloud transcription. |
+| Monitored transfer | Close the agent after the private brief. Transcribe the joined call with Cohere. | Missing or failed ASR stops monitoring. The two people stay connected. |
+| Mock | Existing isolated fake providers | Never use live credentials. |
 
-## Check the branch without credentials
+Do not resolve agent credentials for listen or playback. Do not pass instructions,
+tools or text keys into local ASR. Do not enable cloud transcription on later
+session updates. Do not reuse recogniser state between calls. Do not interpret a
+late transcript as a fresh greeting during transfer. Do not fall back to another
+provider on failure.
 
-From the repository root use Node 24, npm and a non-root account. The first block uses loopback fakes, an intercepted text stream and stub child processes. It needs no model files, login, GPU or phone. The full offline bridge suite also runs these checks via `npm test`.
+Exact speech uses [Kokoro](../bridge/src/scripted.ts). The bridge sends 8 kHz
+mono signed 16-bit little-endian PCM to [Cohere](../scripts/cohere-asr.py) over
+loopback. The companion loads local files only and supports English. Keep
+both ports private. Local processing does not disable authorised MCP transcript
+access, call history, configured webhooks or the carrier. An active agent
+receives live audio and its configured call context.
 
-```sh
-(cd bridge && npm ci && npm run typecheck && node test/cascade-check.ts && node test/pi-check.js)
-```
+## Verification
 
-For the [isolated Docker suite](../CONTRIBUTING.md#development), use a Linux Docker user with Compose v2, jq, Perl and OpenSSL. It builds from the checkout, generates disposable passwords, publishes no ports and runs in a network namespace with loopback only. It exercises the original mock, simulated OpenAI SIP transfers and a separate local speech process with fake ARI. It does not exercise a GPU or the subscription service.
+Use [the development checks](../CONTRIBUTING.md#development) with synthetic
+audio and disposable endpoints. Verify silence rejection, PCMU decoding, turn
+identifiers, bounded buffering, invalid responses and cancellation. Exercise
+listen without a provider key, playback without ASR, local screening and
+OpenAI session updates without an input transcription model. Check the
+[preflight tool](mcp.md#call-preflight) before a real operation.
 
-```sh
-docker build --pull --tag voice-call-mcp:ci ./bridge
-./scripts/ci-mock-calls.sh voice-call-mcp:ci
-```
+## Local companions
 
-## What leaves the machine
+Use Python 3.11 on a staging host. The recogniser uses CUDA with BF16 if available and otherwise runs on CPU with float32. CPU transcription may exceed the ten-second per-utterance timeout. Keep the bridge and both companions in the same loopback namespace. Linux host networking supports this. Docker Desktop and a GPU on a separate LAN machine are not supported by these defaults. Never expose companion ports to the LAN.
 
-Asterisk supplies 8 kHz PCMU. The bridge decodes each utterance to mono signed 16-bit PCM, sends it to loopback Cohere ASR, and sends reply text to loopback Kokoro. Kokoro produces 8 kHz PCM that the bridge encodes back to PCMU. Local disclosure, operator `say` and voicemail playback use the same renderer. The assistant waits for Asterisk to confirm protected disclosure playback. A renderer failure stops the call. No audio, recording or codec input is attached to a text request.
-
-**Caller transcripts leave the host.** The selected text provider receives the assistant name, direction, objective, call instructions, recent operator updates and up to ten recent dialogue entries. These can contain sensitive facts, caller speech, keypad input and private briefing notes. OpenRouter also receives available tool schemas and recent tool results. The endpoint is fixed to `https://openrouter.ai/api/v1/chat/completions` and redirects are rejected. Pi controls its own ChatGPT connection and can include client and working-directory metadata. Review applicable privacy, consent and subscription terms before use. Existing MCP, webhook, local transcript storage and carrier settings still apply.
-
-The bridge omits automatic caller ID, phone book data, the standing profile and private context packs from this prompt. Supply necessary instructions separately. Outbound contact, conversation context and context pack inputs are rejected. Local voicemail listening and human-answer screening use transcription only. Automatic menu navigation still uses the bridge's existing rules. No cloud speech fallback is configured.
-
-## Optional host setup for later use
-
-The following steps install software and can incur provider usage after activation. They are separate from the synthetic checks. Use a staging host with a CUDA-capable RTX 4080-class GPU, compatible NVIDIA driver and Python 3.11. Keep the bridge and both companions in the same loopback namespace. Linux host networking supports this. Docker Desktop and a GPU on a separate LAN machine are not supported by these defaults. Never expose companion ports to the LAN.
-
-Supply your own authorized local model files. Review the [Cohere Transcribe 2 Nano model card](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) and [Kokoro ONNX instructions](https://github.com/thewh1teagle/kokoro-onnx). Use a complete local snapshot of `CohereLabs/cohere-transcribe-2.0-nano` or the larger `CohereLabs/cohere-transcribe-2.0`. The ASR script requires CUDA, BF16 and native Transformers support. It loads local files only. The commands assume CUDA-compatible PyTorch wheels are available for the host. Verify CUDA support before starting the service.
+Supply your own authorized local model files. Review the [Cohere Transcribe 2 Nano model card](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) and [Kokoro ONNX instructions](https://github.com/thewh1teagle/kokoro-onnx). Use a complete local snapshot of `CohereLabs/cohere-transcribe-2.0-nano` or the larger `CohereLabs/cohere-transcribe-2.0`. The ASR script uses native Transformers support and loads local files only. Install PyTorch for your hardware.
 
 ```sh
 python3.11 -m venv .venv-asr
 .venv-asr/bin/python -m pip install 'transformers[torch,audio]==5.27.0' scipy numpy
-.venv-asr/bin/python -c 'import torch; assert torch.cuda.is_available() and torch.cuda.is_bf16_supported()'
 python3.11 -m venv .venv-tts
 .venv-tts/bin/python -m pip install kokoro-onnx scipy numpy
 ```
@@ -54,52 +66,24 @@ Start each companion in its own terminal from the repo root. Substitute your loc
 .venv-tts/bin/python scripts/kokoro-render.py /models/kokoro-v1.0.onnx /models/voices-v1.0.bin --voice af_sarah --language en-us --port 8894
 ```
 
-Use the shared voice service with no account preset on the selected assistant. Existing xAI and OpenAI presets remain available when switching back. To prevent an accidental cloud audio path, selecting a preset in local mode rejects the call. Keep the host-only port settings in the bridge environment. Set the shared service in the dashboard if dashboard-managed preferences override the environment. Recreate the staging bridge after environment changes.
+Set distinct loopback ports in the bridge environment and recreate the bridge
+after changes. Set `GROK_MODE=live` for real speech. A keyless environment can
+run listen and playback. For the active agent set `VOICE_PROVIDER=openai` and
+supply `OPENAI_API_KEY` privately. Check for saved dashboard or assistant
+overrides as described in [configuration](configuration.md#openai-realtime).
+A successful local health check indicates that the model loaded. It does not
+measure recognition quality or transcription latency.
+
+Speech detection requires 60 ms above the energy threshold. Each turn ends
+after 500 ms of quiet or 30 seconds of continuous audio. The recogniser queues
+up to two more turns behind a pending request. Overflow, invalid responses and
+timeouts stop recognition. Optional OpenAI caller transcription can fail without
+ending the conversation. Features that rely on caller text, including callback
+confirmation, then lack evidence to proceed. For live OpenAI calls only a
+nonempty result for the latest local utterance can authorise a callback. A
+new speech start, missing result or recognition failure invalidates prior text.
 
 ```ini
 COHERE_PORT=8895
 KOKORO_PORT=8894
-GROK_MODE=live
-VOICE_PROVIDER=local
-ENABLE_REAL_WORLD_DIALLING=false
 ```
-
-For `local`, enter the dedicated OpenRouter key in Voice service or supply `OPENROUTER_API_KEY` privately to the bridge. For Pi, set `VOICE_PROVIDER=local-pi` and follow the next section. Neither path requires an xAI or OpenAI Platform key. Both use live text services and can consume credits or quota. Mock mode remains available with xAI. To return to mock choose `VOICE_PROVIDER=xai` and `GROK_MODE=mock` together.
-
-## Optional subscription companion
-
-Use a separate unprivileged Linux account named `voice-pi` with home `/var/lib/voice-pi` and a private directory `/var/lib/voice-pi/agent` (mode 0700). Give its group access only to the socket directory `/run/voice-pi`. Use a dedicated shared group for that directory, owned by the service account with mode 2750, and add the bridge process to that group. The setgid directory ensures that the socket inherits the group. Recreate the runtime directory on reboot. Keep the profile outside the checkout and never mount it into the bridge.
-
-Install the pinned [Pi package](https://www.npmjs.com/package/@earendil-works/pi-coding-agent/v/1.12.0) with Node 24 in a separate administrator-owned prefix. The service account must not be able to replace the executable. Node must be on `/usr/local/bin` or `/usr/bin`.
-
-```sh
-npm install --prefix /opt/voice-pi --save-exact @earendil-works/pi-coding-agent@1.12.0
-```
-
-As the service account, manually sign in once using the [documented Codex subscription login](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/subscriptions.md). Start in an empty directory. Choose account sign-in only. Do not add API keys, model overrides, settings or packages. Never copy a login from another profile.
-
-```sh
-export PI_CODING_AGENT_DIR=/var/lib/voice-pi/agent
-/opt/voice-pi/node_modules/.bin/pi auth login openai-codex
-/opt/voice-pi/node_modules/.bin/pi auth check --provider openai-codex --json --no-refresh
-node /path/to/voice-call-mcp/scripts/pi-turn.mjs
-```
-
-For Compose, add this to a private override with the numeric socket group ID. Mount only the socket directory. Native Linux bridge processes can use the same path directly.
-
-```yaml
-services:
-  bridge:
-    group_add:
-      - "${VOICE_PI_GID:?Set the shared socket group ID}"
-    volumes:
-      - /run/voice-pi:/run/voice-pi:ro
-```
-
-Each turn requires a ready OAuth status, then launches one [print-mode](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/cli.md) process with fixed arguments, a fresh directory, a minimal environment and JSON on stdin. Tool access, extensions, MCP, skills, prompt templates, project context and session storage are disabled. Startup checks run offline. Only a completed text response from the selected model can be spoken. No generated command or JSON is executed. Unsupported model access, expired login, quota exhaustion, CLI errors or timeout end the turn and call. There is no fallback to OpenRouter. Expect two CLI startups per spoken turn, subscription limits and variable latency. The companion handles one request at a time, with an 18-second overall deadline and a 512 KiB CLI output cap.
-
-## Current limits
-
-- English only, single configured Kokoro voice. Use one call at a time. No callback tasks, including outbound voicemail that requires a callback. Pi cannot choose saved greetings, request tools or autonomously transfer via an LLM action.
-- Energy-based endpointing uses 60 ms of speech and 500 ms of quiet. Noise, echoes and short interjections can cause missed or premature turns. At most 30 seconds per utterance and two waiting utterances. Overflow and companion errors stop the call. Speech overlapping another reply cancels the pending generation.
-- OpenRouter streams are assembled and validated before playback or action. Mixed speech plus tool calls, parallel calls, incomplete streams and duplicate actions fail closed. This adds latency. Local models, real-world acoustics, subscription availability and end-to-end response time require separate validation.

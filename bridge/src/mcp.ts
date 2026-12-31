@@ -1,10 +1,14 @@
+import type { AndroidGateway } from './android-gateway.ts';
+import { getLineHealth } from './line-health.ts';
+import { preflightCall } from './preflight.ts';
 // Phase 3: authenticated Streamable HTTP MCP server so Grok Bot can drive calls.
 import http from 'node:http';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
-import { config, hasVoiceKey, log, maxTimerSeconds, outboundHandoffDefault, realWorldEnabled, transfersEnabled } from './config.ts';
+import { config, log, maxTimerSeconds, outboundHandoffDefault, realWorldEnabled, transfersEnabled } from './config.ts';
 import type { CallManager } from './calls.ts';
+import { safeReceipt, type SetupReceipt } from './call-setup.ts';
 import { callbackSchema, listCallbacks } from './callbacks.ts';
 import { MENU_LABEL } from './answer-detector.ts';
 import { readOperatorRules } from './operator.ts';
@@ -14,7 +18,20 @@ import { activeMcpClient, authenticateMcpClient, bootstrapMcpClient, onMcpRevoca
 
 const ok = (data: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(data, null, 2) }] });
 const fail = (e: unknown) => ({ isError: true, content: [{ type: 'text' as const, text: `Error: ${(e as Error).message ?? String(e)}` }] });
-function buildServer(calls: CallManager, ari: Ari, disconnected: AbortSignal, allowed: (scope: McpScope) => boolean, active: () => boolean, agentId?: string): McpServer {
+// Call scopes do not grant access to directory membership. Filter every
+// candidate and receipt stage without mutating the owner's history.
+function mcpSetup(setup:SetupReceipt['selected']) {
+  return {...setup, context:setup.context.filter(category=>category!=='phone_book')};
+}
+
+function mcpReceipt(value:unknown) {
+  const receipt = safeReceipt(value);
+  if (!receipt) return;
+  return {selected:mcpSetup(receipt.selected), sessionUpdateObserved:receipt.sessionUpdateObserved,
+    sessionSubmitted:receipt.sessionSubmitted && mcpSetup(receipt.sessionSubmitted)};
+}
+
+function buildServer(calls: CallManager, ari: Ari, disconnected: AbortSignal, allowed: (scope: McpScope) => boolean, active: () => boolean, clientId: string, agentId?: string, android?:AndroidGateway): McpServer {
   const limits = readAgentLimits(config.dataDir,agentId);
   const eventWait = Math.min(config.waitMaxSec, limits.waitSeconds ?? config.waitMaxSec);
   const defaultWait = Math.min(config.waitDefaultSec,eventWait);
@@ -46,15 +63,16 @@ function buildServer(calls: CallManager, ari: Ari, disconnected: AbortSignal, al
   const handoffDescriptions = {
     warm: `"warm" briefs ${config.ownerName} privately, connects them and leaves.`,
     cold: '"cold" connects them as soon as they answer, with no brief.',
-    monitored: '"monitored" gives a private brief and then stays silent on the line, transcribing.',
+    monitored: '"monitored" gives a private brief and then uses local transcription when available.',
   };
   const allowedHandoffs = config.handoffAllowedModes.map(mode => handoffDescriptions[mode]).join(' ');
   const humanHandoffs = config.handoffAllowedModes.filter(mode => mode !== 'monitored');
 
-  if (allowed('calls:place')) s.registerTool('make_call', {
-    title: 'Place a phone call with the configured voice agent',
-    description: `Dial a destination and let the configured voice agent hold the conversation. Local speech sends caller transcripts and instructions to the selected text provider. ONLY local test extensions in the allowlist (${config.allowedExtensions.join(', ')}) can be called; real-world numbers are ${realWorldEnabled() ? `ENABLED subject to gateway country rules: pass the number in full E.164 with a leading + (e.g. +14155550123), still only with confirm=true; malformed and premium-rate numbers are refused` : 'disabled'}. Get explicit user approval for this specific call first, then pass confirm=true. Returns a call_id. Then loop wait_for_question(call_id, since_seq) to receive the agent's questions within ~100 ms and answer_question immediately.`,
-    inputSchema: {
+  const outboundSchema = {
+      call_mode: z.enum(['conversation','playback','listen']).optional().describe('Default conversation. Playback plays one approved clip without a voice session. Live listen uses local Cohere without replies and permits explicit local say and cold transfer.'),
+      recording_id: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/).optional().describe('Approved local recording ID for playback or listen. Omit the .ulaw extension.'),
+      announcement: z.string().trim().min(1).max(1000).optional().describe('Literal approved text rendered by local Kokoro instead of recording_id. Playback requires one of these two sources.'),
+      after_playback: z.enum(['hangup','cold']).optional().describe('Playback only. Hang up by default or transfer directly to the owner with approval.'),
       destination: z.string().describe('Local extension ("1001") or, real-world numbers in full E.164 with a leading +, e.g. "+14155550123"'),
       objective: z.string().describe('What the call should achieve'),
       language: z.string().optional().describe('Preferred spoken language for this call, e.g. fr or pt-BR. Subject to the configured language policy.'),
@@ -72,24 +90,52 @@ function buildServer(calls: CallManager, ari: Ari, disconnected: AbortSignal, al
         name: z.string().trim().min(1).max(64),
         reason: z.string().trim().min(1).max(180),
         callback_number: z.string().optional(),
-      }).optional().describe('Requires xAI or local Kokoro. Opt in to leaving an approved name and brief reason after a confirmed recording cue. Enable a callback task. Omit callback_number to use the selected line’s number.'),
+      }).optional().describe('Requires xAI or local Kokoro for OpenAI. Opt in to leaving an approved name and brief reason after a confirmed recording cue. Enable a callback task. Omit callback_number to use the selected line’s number.'),
       handoff: z.enum(['off', ...config.handoffAllowedModes]).optional().describe(transfersEnabled()
         ? `How the voice agent may put the call through to ${config.ownerName} (extension ${config.handoffTarget}). Default "${outboundHandoffDefault()}". "off" disables handoff for the voice agent. ${allowedHandoffs} If the owner doesn't answer, the agent takes a message.`
         : 'Transfers are disabled. Omit this argument or use "off".'),
       handoff_on_human: (humanHandoffs.length ? z.enum(humanHandoffs) : z.never()).optional()
-        .describe('Ring the owner once only after a likely person answers. Use warm for a private brief or cold to connect directly.'),
+        .describe('Conversation only. Ring the owner once only after a likely person answers. Use warm for a private brief or cold to connect directly.'),
       menu_choices: z.array(z.string().trim().regex(MENU_LABEL)).min(1).max(3).optional()
         .describe('With handoff_on_human, navigate announced department or language labels in order, e.g. ["English", "reservations"]. Never use for payments, confirmations or account credentials.'),
-      confirm: z.boolean().describe('Must be true, and only after the user approved this call'),
-    },
-  }, wrap(async (a: any) => {
+  };
+  const outboundRequest = (a:any) => {
     const voicemail = a.outbound_voicemail;
-    const r = await calls.makeCall({ destination: a.destination, objective: a.objective, language: a.language, greetingId: a.greeting_id, instructions: a.instructions, conversationContext: a.conversation_context, contextPack: a.context_pack, contact: a.contact, calleeIsOwner: a.callee_is_owner, handoff: a.handoff, maxDurationSec: a.maximum_duration, callback: a.callback, confirm: a.confirm,
+    if (a.after_playback === 'cold' && !allowed('calls:control')) throw new Error('Cold transfer requires calls:control.');
+    return { callMode:a.call_mode, recordingId:a.recording_id, announcement:a.announcement, afterPlayback:a.after_playback,
+      destination: a.destination, objective: a.objective, language: a.language, greetingId: a.greeting_id, instructions: a.instructions, conversationContext: a.conversation_context, contextPack: a.context_pack, contact: a.contact, calleeIsOwner: a.callee_is_owner, handoff: a.handoff, maxDurationSec: a.maximum_duration, callback: a.callback, confirm: a.confirm,
       outboundVoicemail: voicemail && { name: voicemail.name, reason: voicemail.reason, callbackNumber: voicemail.callback_number },
       handoffOnHuman: a.handoff_on_human, menuChoices: a.menu_choices,
       profileId: a.profile_id, agentId,
-    });
-    return { call_id: r.id, callback_task_id: r.callbackTaskId, status: r.status, gateway: r.gateway, gateway_reason: r.gatewayReason, carrier_rate: r.carrierRate && { currency: r.carrierRate.currency, prefix: r.carrierRate.prefix, per_minute: r.carrierRate.perMinute }, mode: r.mode, language: r.language, handoff_mode: r.handoffMode, handoff_on_human: r.humanHandoffMode, note: r.mode === 'mock' ? 'GROK_MODE=mock: using local mock audio.' : undefined };
+    };
+  };
+  if (allowed('calls:place') && allowed('system:read')) s.registerTool('preflight_call', {
+    title:'Check outbound call readiness',
+    description:'Check a preview_call plan against gateway availability, duration limits, transcription, exact speech and cold transfer. Checks local Cohere readiness when applicable and probes Kokoro with a fixed test phrase. No dial, reservation or external provider check. Check every candidate and obtain separate approval before make_call.',
+    inputSchema:outboundSchema,
+  }, wrap((a:any,signal)=>preflightCall(calls,ari,android,outboundRequest(a),
+    {control:allowed('calls:control'),transcript:readTranscript},signal ? AbortSignal.any([signal,disconnected]) : disconnected)));
+
+  if (allowed('calls:place')) s.registerTool('preview_call', {
+    title:'Preview outbound call setup',
+    description:'Offline plan only. Use preflight_call for readiness when permitted. Dynamic routes show eligible candidates. No call, reservation, approval or readiness check. Always get separate approval before make_call.',
+    annotations:{readOnlyHint:true},
+    inputSchema:outboundSchema,
+  }, wrap((a:any)=>{
+    const plan = calls.previewCall(outboundRequest(a));
+    return {...plan,candidates:plan.candidates.map(mcpSetup)};
+  }));
+
+  if (allowed('calls:place')) s.registerTool('make_call', {
+    title: 'Place an outbound call',
+    description: `Check business hours in the destination timezone and use preflight_call when available. Choose conversation for dialogue, conversation with handoff_on_human and optional menu_choices for simple keypad menus (manual say/DTMF blocked during detection), listen for supervised IVR (get_call_transcript with timeout_s, send_dtmf, local Kokoro say, then wait_for_human for approved cold transfer), playback for one announcement. Allowed local extensions: ${config.allowedExtensions.join(', ')}. Real-world numbers are ${realWorldEnabled() ? `ENABLED subject to gateway country rules: pass the number in full E.164 with a leading + (e.g. +14155550123), still only with confirm=true; malformed and premium-rate numbers are refused` : 'disabled'}. Obtain explicit approval for each attempt including retries before confirm=true. If the response is lost, check list_calls first. Returns a call_id. In conversation mode loop wait_for_question(call_id, since_seq) to receive the agent's questions within ~100 ms and answer_question immediately.`,
+    inputSchema: {
+      ...outboundSchema,
+      confirm: z.boolean().describe('Must be true, and only after the user approved this call'),
+    },
+  }, wrap(async (a: any) => {
+    const r = await calls.makeCall(outboundRequest(a));
+    return { call_id: r.id, call_mode:r.callMode, after_playback:r.afterPlayback, callback_task_id: r.callbackTaskId, status: r.status, gateway: r.gateway, gateway_reason: r.gatewayReason, carrier_rate: r.carrierRate && { currency: r.carrierRate.currency, prefix: r.carrierRate.prefix, per_minute: r.carrierRate.perMinute }, mode: r.mode, language: r.language, handoff_mode: r.handoffMode, handoff_on_human: r.humanHandoffMode, note: r.callMode !== 'playback' && r.mode === 'mock' ? 'GROK_MODE=mock: using local mock audio.' : undefined };
   }));
 
   if (allowed('callbacks:read')) s.registerTool('list_callbacks', {
@@ -114,25 +160,28 @@ function buildServer(calls: CallManager, ari: Ari, disconnected: AbortSignal, al
   }, wrap((a: any) => {
     const r = calls.get(a.call_id);
     if (!r) throw new Error(`Unknown call ${a.call_id}`);
-    return { call_id: r.id, status: r.status, gateway: r.gateway, gateway_reason: r.gatewayReason, direction: r.direction, remote_party: r.remoteParty, created_at: r.createdAt, ringing_at: r.ringingAt, answered_at: r.answeredAt, ended_at: r.endedAt, end_reason: r.endReason, screened_count: r.screenedCount, handoff_mode: r.handoffMode, handoff_on_human: r.humanHandoffMode, handoff: readTranscript ? r.handoff : r.handoff && { mode: r.handoff.mode, state: r.handoff.state },
+    return { waiting_for_human: calls.waitingForHuman(r.id) || undefined, setup_receipt:r.endedAt ? mcpReceipt(r.setupReceipt) : undefined, call_id: r.id, call_mode:r.callMode, after_playback:r.afterPlayback, status: r.status, gateway: r.gateway, gateway_reason: r.gatewayReason, direction: r.direction, remote_party: r.remoteParty, created_at: r.createdAt, ringing_at: r.ringingAt, answered_at: r.answeredAt, ended_at: r.endedAt, end_reason: r.endReason, screened_count: r.screenedCount, handoff_mode: r.handoffMode, handoff_on_human: r.humanHandoffMode, handoff: readTranscript ? r.handoff : r.handoff && { mode: r.handoff.mode, state: r.handoff.state },
       outbound_voicemail: readTranscript ? r.outboundVoicemail : undefined,
       pending_questions: readOperator ? calls.pendingQuestions(r.id).map((q) => ({ question_id: q.id, question: q.question, urgency: q.urgency })) : [] };
   }));
 
   if (allowed('calls:transcript')) s.registerTool('get_call_transcript', {
     title: 'Get call transcript',
-    description: 'Transcript so far (works during and after the call). Roles: assistant (AI), caller (other party), operator, dtmf_in, dtmf_out, event.',
-    inputSchema: { call_id: z.string(), since_index: z.number().int().optional().describe('Only entries from this index on') },
-  }, wrap((a: any) => {
-    const r = calls.get(a.call_id);
-    if (!r) throw new Error(`Unknown call ${a.call_id}`);
-    const from = a.since_index ?? 0;
-    return { call_id: r.id, status: r.status, next_index: r.transcript.length, entries: r.transcript.slice(from) };
-  }));
+    description: 'Read a snapshot or wait for matching entries on one call. For spoken menu prompts use roles=["caller"] and timeout_s. Pass next_index as since_index even on timeout (it counts all roles). Stop on terminal status. General call events do not carry transcript entries.',
+    inputSchema: {
+      call_id: z.string(),
+      since_index: z.number().int().optional().describe('Only entries from this index on. Defaults to 0.'),
+      roles: z.array(z.enum(['assistant','caller','operator','system','dtmf_in','dtmf_out','event'])).min(1).optional(),
+      timeout_s: z.number().nonnegative().optional().describe(`Seconds to wait for a match or call end. Default 0 (snapshot), max ${eventWait}. On expiry timed_out=true.`),
+    },
+  }, wrap((a: any, signal) => calls.readTranscript(a.call_id, {
+    sinceIndex: a.since_index, roles: a.roles, timeoutMs: a.timeout_s ? toMs(a.timeout_s) : 0,
+    signal: signal ? AbortSignal.any([disconnected, signal]) : disconnected,
+  })));
 
   if (allowed('calls:control')) s.registerTool('update_call_context', {
     title: 'Steer an active call',
-    description: 'Give the voice agent new instructions or facts mid-call. Send only what it needs for this call (minimal), nothing more. mode "session" rewrites its system prompt (session.update), "inject" adds a tagged [OPERATOR MESSAGE] to the conversation, "both" (default) does both. respond_now (default true) makes the agent speak it right away, after finishing its current sentence.',
+    description: 'Conversation only. This cannot guarantee silence. Start in listen mode for exact menu control. Give the voice agent new instructions or facts mid-call. Send only what it needs for this call (minimal), nothing more. mode "session" rewrites its system prompt (session.update), "inject" adds a tagged [OPERATOR MESSAGE] to the conversation, "both" (default) does both. respond_now (default true) makes the agent speak it right away, after finishing its current sentence.',
     inputSchema: {
       call_id: z.string(),
       instructions: z.string().optional(),
@@ -154,10 +203,24 @@ function buildServer(calls: CallManager, ari: Ari, disconnected: AbortSignal, al
     return { call_id: r.id, status: r.status, live_updates: r.liveUpdates.length };
   }));
 
+  if (transfersEnabled() && config.handoffAllowedModes.includes('cold') && allowed('calls:control') && readTranscript) {
+    s.registerTool('wait_for_human', {
+      title: 'Transfer once a person answers after manual menu navigation',
+      description: 'Answered listen calls only. Arm once in the queue with on_human=cold_handoff and confirm=true only after the owner requests this transfer. Returns immediately. New English greetings can trigger one cold transfer. Detection is approximate. Keep checking caller transcripts. With calls:read monitor wait_for_call_event with since_seq=next_seq. Use on_human=cancel before resuming manual controls. To stop the call, hang_up.',
+      inputSchema: {
+        call_id: z.string(), on_human: z.enum(['cold_handoff', 'cancel']),
+        confirm: z.boolean().optional().describe('Required true for cold_handoff after explicit approval. Omit for cancel.'),
+      },
+    }, wrap((a: { call_id: string; on_human: 'cold_handoff' | 'cancel'; confirm?: boolean }) =>
+      calls.waitForHuman(a.call_id, a.on_human, a.confirm === true, {
+        agentId, active, onRevoke: stop => onMcpRevocation(config.dataDir, clientId, stop),
+      })));
+  }
+
   if (transfersEnabled()) {
     if (allowed('calls:control')) s.registerTool('handoff_call', {
       title: `Put an active call through to ${config.ownerName}`,
-      description: `Put an answered call through to ${config.ownerName}'s phone now, only when they ask for it. The agent asks the other party to hold. ${allowedHandoffs} Omit mode to use the call's mode if allowed. Follow progress on wait_for_call_event. If unanswered, the agent takes a message and sends a handoff_unanswered webhook.`,
+      description: `Put an answered call through to ${config.ownerName}'s phone now, only when they ask for it. Listen permits only cold transfer without speech. In conversation the agent asks the other party to hold. ${allowedHandoffs} Omit mode to use the call's mode if allowed. Follow progress on wait_for_call_event. In conversation, if unanswered, the agent takes a message and sends a handoff_unanswered webhook.`,
       inputSchema: {
         call_id: z.string(),
         mode: z.enum(config.handoffAllowedModes).optional(),
@@ -174,13 +237,13 @@ function buildServer(calls: CallManager, ari: Ari, disconnected: AbortSignal, al
 
   if (allowed('calls:control')) s.registerTool('send_dtmf', {
     title: 'Press keypad keys on the call',
-    description: 'Send DTMF digits (0-9, *, #) on an answered call, e.g. to navigate a phone menu.',
+    description: 'Send 0-9, * or # for the current prompt on an answered call. Never send PINs or one-time codes. Report requested progress immediately, masking private digits. Sent does not mean accepted. Check the next prompt before repeating or trying another route.',
     inputSchema: { call_id: z.string(), digits: z.string() },
   }, wrap(async (a: any) => { await calls.sendDtmf(a.call_id, a.digits, 'operator'); return { call_id: a.call_id, sent: a.digits }; }));
 
   if (allowed('calls:control')) s.registerTool('say', {
     title: 'Make the voice agent say exact words',
-    description: `Requires xAI or local Kokoro. Make the voice agent speak exactly the given text on an answered call, word for word (text-to-speech of the literal string, no model rewrite). Use when wording matters (a number, a name, a confirmation, a correction); for steering her behaviour use update_call_context instead. By default she finishes what she is saying first; interrupt=true cuts her off at once. The line is recorded in the transcript as an operator entry. Not available while a handoff to ${config.ownerName} is in progress.`,
+    description: `Speak only approved words. Never give a blanket yes to an ambiguous confirmation. Unavailable in playback. In listen mode say requires local Kokoro and protects the line from interruption. Conversation requires xAI or local Kokoro for OpenAI. Make the voice agent speak exactly the given text on an answered call, word for word (text-to-speech of the literal string, no model rewrite). Use when wording matters (a number, a name, a confirmation, a correction); for steering her behaviour use update_call_context instead. By default she finishes what she is saying first; interrupt=true cuts her off at once. The line is recorded in the transcript as an operator entry. Not available while a handoff to ${config.ownerName} is in progress.`,
     inputSchema: {
       call_id: z.string(),
       text: z.string().describe('Exact words to speak, max 1000 characters'),
@@ -191,7 +254,7 @@ function buildServer(calls: CallManager, ari: Ari, disconnected: AbortSignal, al
 
   if (allowed('calls:control')) s.registerTool('hang_up', {
     title: 'Hang up a call',
-    description: 'Terminate an active (or still ringing) call.',
+    description: 'Terminate an active or ringing call and cancel pending detection. On a stop request do this immediately, verify termination and do not redial.',
     inputSchema: { call_id: z.string() },
   }, wrap(async (a: any) => { const r = await calls.hangUp(a.call_id); return { call_id: r.id, status: 'hanging_up' }; }));
 
@@ -228,7 +291,7 @@ function buildServer(calls: CallManager, ari: Ari, disconnected: AbortSignal, al
 
   if (allowed('calls:read')) s.registerTool('wait_for_call_event', {
     title: 'Long-poll for any call event',
-    description: 'Like wait_for_question but wakes on EVERY event: status changes (ringing, answered), questions, handoff progress (type "handoff": ringing, briefing, connected, failed, unanswered_message with the message taken), and the call ending (status completed/failed/busy/no_answer, with end_reason). Use it to wait for the call to end. wait_for_question also wakes on handoff failed / unanswered_message.',
+    description: 'Use get_call_transcript with timeout_s for speech and tones. This waits for status changes (ringing, answered), questions, handoff progress (type "handoff": ringing, briefing, connected, failed, cancelled, unanswered_message with the message taken), and the call ending (status completed/failed/busy/no_answer, with end_reason). Use it to wait for the call to end. wait_for_question also wakes on handoff failed / unanswered_message.',
     inputSchema: waitArgs,
   }, wrap((a: any, signal) => readEvents({ signal: signal ? AbortSignal.any([disconnected, signal]) : disconnected, callId: a.call_id, sinceSeq: a.since_seq, timeoutMs: toMs(a.timeout_s), wake: 'any' })));
 
@@ -260,13 +323,20 @@ function buildServer(calls: CallManager, ari: Ari, disconnected: AbortSignal, al
     title: 'List recent calls',
     description: 'Recent calls, newest first, inbound and outbound. Includes screened (rejected) gateway calls that were never answered.',
     inputSchema: { limit: z.number().int().optional() },
-  }, wrap((a: any) => ({ calls: calls.list(a.limit ?? 20).map((r) => ({ call_id: r.id, direction: r.direction, remote_party: r.remoteParty, status: r.status, outcome: r.outcome, created_at: r.createdAt, ended_at: r.endedAt, end_reason: r.endReason, screened_count: r.screenedCount })) })));
+  }, wrap((a: any) => ({ calls: calls.list(a.limit ?? 20).map((r) => ({ call_id: r.id, call_mode:r.callMode, direction: r.direction, remote_party: r.remoteParty, status: r.status, outcome: r.outcome, created_at: r.createdAt, ended_at: r.endedAt, end_reason: r.endReason, screened_count: r.screenedCount })) })));
 
   if (allowed('system:write')) s.registerTool('set_inbound_context', {
     title: 'Set context for inbound calls',
     description: 'Standing instructions and context for calls the agent answers from an extension or gateway. Omit both to read the current values.',
     inputSchema: { instructions: z.string().optional(), context: z.string().optional() },
   }, wrap((a: any) => (a.instructions === undefined && a.context === undefined ? calls.inbound : calls.setInboundContext(a))));
+
+  if (allowed('system:read')) s.registerTool('get_line_health', {
+    title: 'Gateway line readiness',
+    description: 'Check outgoing readiness and reasons before dialling. Degraded means SIP online with incomplete evidence, such as stale telemetry. SIP reachability cannot verify physical service or end-to-end audio. Does not authorise a call.',
+    annotations: { readOnlyHint:true },
+    inputSchema: {},
+  }, wrap(() => getLineHealth(ari,calls,android)));
 
   if (allowed('system:read')) s.registerTool('get_system_status', {
     title: 'Telephony system status',
@@ -284,7 +354,7 @@ function buildServer(calls: CallManager, ari: Ari, disconnected: AbortSignal, al
         && config.mockUrl === 'ws://127.0.0.1:8091/v1/realtime'
         && !config.system && !config.callWebhookUrl && !config.androidGwEnabled && !config.realWorldDialling
         && config.handoffDefaultMode === 'off' && config.handoffInboundMode === 'off',
-      ari_connected: ari.connected, voice_mode: config.mode, model: config.model, voice_provider: config.voiceProvider, live_key_present: hasVoiceKey(), agent_name: config.agentName, disclosure_greeting: config.disclosureGreeting,
+      ari_connected: ari.connected, voice_mode: config.mode, model: config.model, voice_provider: config.voiceProvider, live_key_present: !!(config.voiceProvider==='openai' ? config.openaiKey : config.xaiKey), agent_name: config.agentName, disclosure_greeting: config.disclosureGreeting,
       allowed_extensions: config.allowedExtensions, real_world_dialling: realWorldEnabled(), real_world_gate: 'make_call confirm=true; E.164 only; premium ranges and gateway country rules enforced', extension_1001_state: ext1001,
       extensions: config.system?.extensions.map(e=>({ number:e.number, name:e.name })),
       maintenance_locked: maintenanceLocked(),
@@ -296,7 +366,7 @@ function buildServer(calls: CallManager, ari: Ari, disconnected: AbortSignal, al
   return s;
 }
 
-export function startMcp(calls: CallManager, ari: Ari): http.Server {
+export function startMcp(calls: CallManager, ari: Ari, android?:AndroidGateway): http.Server {
   const dir = config.dataDir;
   bootstrapMcpClient(dir, config.mcpToken);
   const server = http.createServer(async (req, res) => {
@@ -338,7 +408,7 @@ export function startMcp(calls: CallManager, ari: Ari): http.Server {
     const disconnected = new AbortController();
     let mcp: McpServer;
     try {
-      mcp = buildServer(calls, ari, disconnected.signal, scope => client.scopes.includes(scope), active, client.agentId);
+      mcp = buildServer(calls, ari, disconnected.signal, scope => client.scopes.includes(scope), active, clientId, client.agentId, android);
     } catch {
       res.writeHead(500);
       res.end();

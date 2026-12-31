@@ -36,7 +36,7 @@ export function prepareCallback(record: CallRecord, request: CallbackRequest): v
   record.callbackTaskId = record.id;
 }
 
-function callbackData(destination: string, objective: string, request: CallbackRequest, manual = false) {
+export function callbackData(destination: string, objective: string, request: CallbackRequest, manual = false) {
   const { purpose, expires_in_hours = 72, ...details } = (manual ? expectationSchema : callbackSchema).parse(request);
   const number = normalizeNumber(destination);
   const pack = JSON.stringify({ objective, ...details });

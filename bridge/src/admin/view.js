@@ -29,6 +29,7 @@ const paths = {
   personAdd:'M3 21v-2a5 5 0 0 1 5-5h3a5 5 0 0 1 5 5v2M9 3a4 4 0 1 0 0 8 4 4 0 1 0 0-8 M19 6v6m-3-3h6',
   overview: 'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z',
   calls: 'M3 5a2 2 0 0 1 2-2h3l2 5-2 2c1 3 3 5 6 6l2-2 5 2v3a2 2 0 0 1-2 2C11 21 3 13 3 5Z',
+  postCallInbox: 'M3 4h18v16H3z M3 13h5l2 3h4l2-3h5 M9 8l2 2 4-4',
   voicemails: 'M6 17a5 5 0 1 1 0-10 5 5 0 0 1 0 10h12a5 5 0 1 0 0-10 5 5 0 0 0 0 10',
   envelope: 'M4 5h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Z M2 7l10 7 10-7',
   envelopeOpen: 'M2 9l10-7 10 7v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2Z M2 9l10 6 10-6',

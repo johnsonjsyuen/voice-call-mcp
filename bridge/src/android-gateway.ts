@@ -180,16 +180,24 @@ export function startAndroidGateway(env = process.env, now = Date.now) {
     ).get(gatewayId, now()) as Device | undefined);
   }
 
-  function status(row?: Device) {
+  type ReportRow = Pick<Device,'gateway_id'|'token_hash'|'incoming'|'outgoing'>;
+  function report(row?: ReportRow) {
     if (!row) return { paired:false, online:false, incoming:false, outgoing:false };
     const sample = observed.get(row.gateway_id);
     const seen = sample?.token === row.token_hash ? sample : undefined;
-    const setup = setupFor(row);
     return {
-      paired:true, model:row.model, lastSeen:seen?.at, health:seen?.health,
+      paired:true, lastSeen:seen?.at, health:seen?.health,
       online: !!seen && now() - seen.at < onlineWindow,
       incoming:!!row.incoming, outgoing:!!row.outgoing,
-      localSetup:setup && seen && now()-seen.at < 20_000 ? {
+    };
+  }
+
+  function status(row?: Device) {
+    const sample = report(row);
+    const setup = row && setupFor(row);
+    return {
+      ...sample, model:row?.model,
+      localSetup:setup && sample.lastSeen != null && now()-sample.lastSeen < 20_000 ? {
         requestId:setup.requestId, expiresAt:setup.expiresAt, portFound:setup.portFound, submitted:setup.submitted,
       } : undefined,
     };
@@ -362,6 +370,13 @@ export function startAndroidGateway(env = process.env, now = Date.now) {
   server.maxConnections = 64;
   server.setTimeout(10_000);
   server.listen(port, bind);
+  function reports() {
+    const rows = androidGatewayAccess(dir, false, db => db.prepare(
+      'SELECT gateway_id,token_hash,incoming,outgoing FROM android_gateway_devices WHERE expires_at>?',
+    ).all(now())) as ReportRow[];
+    return Object.fromEntries(rows.map(row=>[row.gateway_id,report(row)]));
+  }
+
   function states() {
     const system = currentSystem();
     const gateways = system.gateways.filter(row => row.kind === 'android');
@@ -371,7 +386,7 @@ export function startAndroidGateway(env = process.env, now = Date.now) {
       [id, view(line(id,system), rows.find(row => row.gateway_id === id))]));
   }
 
-  return { server, events, admin, states };
+  return { server, events, admin, states, reports };
 }
 
 export type AndroidGateway = NonNullable<ReturnType<typeof startAndroidGateway>>;

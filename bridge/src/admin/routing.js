@@ -93,6 +93,16 @@ function incoming(settings,selected) {
 }
 
 export const outgoingModes = {fixed:'Always use one gateway',any:'Any free gateway',auto:'Lowest available price'};
+function setupPreview(settings) {
+  return html`<form class="panel padded stack" id="previewCall">
+      <h2>Preview call setup</h2>
+      <small>Uses active settings without a call objective or extra context. No call will be placed or approved.</small>
+      ${input('Extension or international number','destination','','tel',true)}
+      ${select('Assistant','profileId',[['','Line or shared default'],...settings.library.profiles.filter(p=>p.enabled && !p.agentId).map(p=>[p.id,p.name])],'')}
+      <button>Preview setup</button><output aria-live="polite"></output>
+    </form>`;
+}
+
 function outgoing(settings) {
   const {system} = settings;
   const {gateways,policy} = system;
@@ -119,16 +129,19 @@ function outgoing(settings) {
         </div>`)}
       </section>
     </div>
+    <div class="stack">
+    ${setupPreview(settings)}
     <form class="panel padded stack" id="rates"><h2>Test an outgoing call</h2>
       ${input('Number with country code','destination','','tel',true)}
-      <button>Check gateway & price</button><output id="preview" aria-live="polite"></output></form>
+      <button>Check gateway & price</button><output id="preview" aria-live="polite"></output></form></div>
   </div>`;
 }
 
 export function routing(settings,tab,selected) {
   const top = tabs({inbound:'Incoming',outbound:'Outgoing'},tab,'routingTab');
   if (!settings.system.gateways.length) return html`${top}
-    <section class="panel padded stack"><h2>Add a gateway to start routing calls</h2>
+    ${tab==='outbound'?setupPreview(settings):''}
+    <section class="panel padded stack"><h2>Add a gateway for external calls</h2>
     <div>${button('Add gateway','equipment','gateways','primary','add')}</div></section>`;
   return html`${top}${tab==='outbound'?outgoing(settings):incoming(settings,selected)}`;
 }

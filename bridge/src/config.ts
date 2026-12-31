@@ -1,5 +1,5 @@
 import { loadPhoneSettings, voicemailExtension } from './system-store.ts';
-import { isLocal, isVoiceProvider, openaiEndpoint, voiceCatalog, validateOpenAI } from './voice-catalog.ts';
+import { isVoiceProvider, openaiEndpoint, voiceCatalog, validateOpenAI } from './voice-catalog.ts';
 import { readSchedule } from './schedules.ts';
 import { installedSystem, managedGateways, type PhoneSystem } from './phone-system.ts';
 import { readGateways } from './gateways.ts';
@@ -61,13 +61,12 @@ export const parseConfig = (env: NodeJS.ProcessEnv, system:PhoneSystem | undefin
   dateFormat: str(env.DASHBOARD_DATE_FORMAT, 'browser'),
   voiceProvider:str(env.VOICE_PROVIDER,'xai'),
   mode: (str(env.GROK_MODE, 'mock').toLowerCase() === 'live' ? 'live' : 'mock') as 'live' | 'mock',
-  routerKey: env.OPENROUTER_API_KEY ?? '',
   openaiKey: env.OPENAI_API_KEY ?? '',
   xaiKey: env.XAI_API_KEY ?? '',
-  liveUrl: isLocal(env.VOICE_PROVIDER) ? '' : env.VOICE_PROVIDER==='openai' ? openaiEndpoint : str(env.XAI_REALTIME_URL, 'wss://api.x.ai/v1/realtime'),
+  liveUrl: env.VOICE_PROVIDER==='openai' ? openaiEndpoint : str(env.XAI_REALTIME_URL, 'wss://api.x.ai/v1/realtime'),
   mockUrl: str(env.MOCK_GROK_URL, 'ws://127.0.0.1:8091/v1/realtime'),
-  model: isLocal(env.VOICE_PROVIDER) ? voiceCatalog[env.VOICE_PROVIDER].model : env.VOICE_PROVIDER==='openai' ? str(env.OPENAI_REALTIME_MODEL,voiceCatalog.openai.model) : str(env.GROK_MODEL,voiceCatalog.xai.model),
-  voice: isLocal(env.VOICE_PROVIDER) ? 'kokoro' : env.VOICE_PROVIDER==='openai' ? str(env.OPENAI_REALTIME_VOICE,voiceCatalog.openai.voice) : str(env.GROK_VOICE,voiceCatalog.xai.voice),
+  model: env.VOICE_PROVIDER==='openai' ? str(env.OPENAI_REALTIME_MODEL,voiceCatalog.openai.model) : str(env.GROK_MODEL,voiceCatalog.xai.model),
+  voice: env.VOICE_PROVIDER==='openai' ? str(env.OPENAI_REALTIME_VOICE,voiceCatalog.openai.voice) : str(env.GROK_VOICE,voiceCatalog.xai.voice),
   outboundGreetWaitMs: Number(env.OUTBOUND_GREET_WAIT_MS ?? 2500),
   languageHint: str(env.GROK_LANGUAGE_HINT, 'en'),
   languages: languagePolicy(env),
@@ -167,22 +166,12 @@ export const parseConfig = (env: NodeJS.ProcessEnv, system:PhoneSystem | undefin
 const bootstrap = Object.fromEntries(Object.entries(env).filter(([key]) => !settingKeys.has(key) || key.endsWith('_CALLBACK_NUMBER')));
 export const config = parseConfig(bootstrap);
 
-export function hasVoiceKey():boolean {
-  switch (config.voiceProvider) {
-    case 'local-pi': return false;
-    case 'local': return !!config.routerKey.trim();
-    case 'openai': return !!config.openaiKey.trim();
-    default: return !!config.xaiKey.trim();
-  }
-}
-
 export function loadedPreference(key: string): string | undefined {
   return settingKeys.has(key) ? env[key] : undefined;
 }
 
-export function applySettings(saved: Record<string, string>, managed: string[] = [], voiceKey?:string, openaiKey?:string, routerKey?:string): void {
+export function applySettings(saved: Record<string, string>, managed: string[] = [], voiceKey?:string, openaiKey?:string): void {
   const effective = { ...process.env };
-  if (routerKey !== undefined) effective.OPENROUTER_API_KEY = routerKey;
   if (openaiKey !== undefined) effective.OPENAI_API_KEY = openaiKey;
   if (voiceKey !== undefined) effective.XAI_API_KEY = voiceKey;
   for (const [key, value] of Object.entries(saved)) {
@@ -216,7 +205,6 @@ export function validateConfig(values = env, current = config, draft = false): v
   const env = values, config = current;
   if (env.PBX_TYPE && env.PBX_TYPE !== 'asterisk') throw new Error('Choose a supported phone server.');
   if (!isVoiceProvider(config.voiceProvider)) throw new Error('Choose an installed voice provider.');
-  if (isLocal(config.voiceProvider) && config.mode!=='live') throw new Error('Local speech requires live mode. Use xAI for mock calls.');
   if (config.voiceProvider==='openai') validateOpenAI(config.model,config.voice);
   if (requestedHandoffModes(env)?.some(mode => !TRANSFER_MODES.some(valid => valid === mode))) {
     throw new Error('Invalid HANDOFF_ALLOWED_MODES: use warm, cold, monitored, or off by itself');

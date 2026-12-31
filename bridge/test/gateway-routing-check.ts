@@ -62,6 +62,28 @@ Object.assign(config, { androidGwEnabled: true, realWorldDialling: true, gateway
 const dial = () => calls.makeCall({ destination, confirm: true, objective: 'test' });
 let attempts = 0;
 try {
+  let probes = 0;
+  ari.endpoint = async () => { probes++; return ready; };
+  const input = { destination,objective:'private-objective',callback:{purpose:'synthetic',permitted_actions:['test'],constraints:'test'} };
+  const dynamic = calls.previewCall(input);
+  assert.equal(dynamic.line,'unknown');
+  assert.deepEqual(dynamic.candidates.map(c=>c.line).sort(),['android','landline']);
+  const {database} = await import('../src/store.ts');
+  assert.equal(database().prepare('SELECT count(*) AS n FROM expected_calls').get()?.n,0);
+  assert.equal(database().prepare('SELECT count(*) AS n FROM calls').get()?.n,0);
+  const policy = config.gateways;
+  config.gateways = readGateways({...defaults,MCP_GATEWAY_MODE:'fixed',MCP_GATEWAY:'android'});
+  assert.equal(calls.previewCall(input).line,'android');
+  assert.equal(probes,0);
+  const old = {model:config.model,voice:config.voice,disclosureGreeting:config.disclosureGreeting};
+  Object.assign(config,{model:'synthetic-secret',voice:'https://synthetic.invalid/private',disclosureGreeting:true});
+  const custom = calls.previewCall(input).candidates[0];
+  assert.equal(custom.scriptedDisclosure,true);
+  assert.equal(custom.model,'custom');
+  assert.equal(custom.voice,'custom');
+  assert.doesNotMatch(JSON.stringify(custom),/synthetic|private|https|1202555/);
+  Object.assign(config,old);
+  config.gateways = policy;
   ari.endpoint = async () => { ari.connected = false; return ready; };
   await assert.rejects(dial(), /disconnected/);
   ari.connected = true;
@@ -79,6 +101,8 @@ try {
   assert.equal(record.carrierRate?.perMinute, 0.05);
   ari.emit('event', { type: 'ChannelDestroyed', cause: 17, channel: { id: 'out-' + record.id } });
   assert.equal(record.status, 'busy');
+  assert.equal(record.setupReceipt?.selected.line,'landline');
+  assert.equal(record.setupReceipt?.sessionSubmitted,undefined);
   assert.equal(attempts, 2);
   config.maxConcurrent = 2;
   const simultaneous = await Promise.all([dial(), dial()]);

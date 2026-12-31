@@ -57,7 +57,11 @@ export interface CallDecision {
   transferName?: string;
 }
 
+export type CallMode = 'conversation' | 'playback' | 'listen';
+
 export interface CallRecord {
+  callMode?: CallMode;
+  afterPlayback?: 'cold' | 'hangup';
   id: string;
   direction: 'outbound' | 'inbound';
   gateway?: GatewayId;
@@ -102,6 +106,7 @@ export interface CallRecord {
   textItems: number;
   bargeIns: number;
   estimatedCostUsd: number | null;
+  setupReceipt?: import('./call-setup.ts').SetupReceipt;
   sessionContext?: { chars: number; has_default_profile: boolean; has_default_instructions: boolean; has_context_pack: boolean; has_conversation_context: boolean; prompt_source?: string; prompt_hash?: string; persona_name?: string; has_persona?: boolean; has_ai_honesty_guardrail?: boolean; has_privacy_rules?: boolean; has_contact?: boolean; callee_is_owner?: boolean; has_non_owner_rule?: boolean };
 }
 
@@ -133,12 +138,23 @@ export const NOANSWER_CAUSES = new Set([18, 19, 20]);
 export const TERMINAL: CallStatus[] = ['completed', 'failed', 'busy', 'no_answer', 'rejected'];
 
 export interface Runtime {
+  announcement?: string | Buffer;
+  openingComplete?: boolean;
+  drainingTranscript?: boolean;
+  mediaJoined?: boolean;
+  startAfterJoin?: () => void;
   speech?: import('./profiles.ts').Speech;
   answerWait?: () => void;      // set while an inbound call is ringing before the answer delay ends
   abandoned?: boolean;          // caller hung up during the answer delay
   voicemailListening?: boolean;
   outboundAnswer?: OutboundAnswer;
   humanHandoffCallbackNumber?: string;
+  listenTurn?: { itemId?: string; eligible: boolean };
+  humanWait?: {
+    timer?: NodeJS.Timeout;
+    active: () => boolean;
+    unsubscribe: () => void;
+  };
   greetTimer?: NodeJS.Timeout;
   greetingChoices?: Greeting[];
   rec: CallRecord;
@@ -147,6 +163,7 @@ export interface Runtime {
   bridgeId?: string;
   media?: MediaConn;
   grok?: VoiceSession;
+  monitor?: import('./local-asr.ts').LocalAsr;
   timers: NodeJS.Timeout[];
   play: { itemId?: string; startedAt?: number; sentBytes: number; buffering: boolean; playing: boolean };
   interrupted: Set<string>;
@@ -181,7 +198,7 @@ export interface Runtime {
   handoff?: {
     ownerChannelId: string; holdBridgeId?: string; timer?: NodeJS.Timeout; briefResp?: number;
     ownerGone?: boolean; connecting?: boolean; callerHeld?: boolean;
-    humanAnswer?: boolean; holding?: boolean;
+    humanAnswer?: boolean; holding?: boolean; transcriptionPaused?: boolean;
     listener?: 'ringing' | 'joining' | 'listening';
   };
   protectedSpeech?: boolean;

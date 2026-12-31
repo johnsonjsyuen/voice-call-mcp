@@ -1,7 +1,7 @@
 import { reviewCleanup, softwarePanel, storagePanel } from './manager.js';
 import { installPickers } from './picker.js';
 import { $, dateStyle, displayDate, html, values, human, icon, stamp, time, button, link, empty, pill, textArea, input, modal, finder, options } from './view.js';
-import { callTable, voicemailList, callDetails, directory, contactForm, contactInput, contactKind, numberRow, suggestion, tasks, taskDetails, expectForm, expectationData, expectationFields, endTask } from './directory.js';
+import { postCallInbox, setupSummary, callTable, voicemailList, callDetails, directory, contactForm, contactInput, contactKind, numberRow, suggestion, tasks, taskDetails, expectForm, expectationData, expectationFields, endTask } from './directory.js';
 import { calendarPage, calendarEditor, periodFields, periodRow, readCalendar } from './calendar.js';
 import { equipmentEditor, equipmentFields, equipmentData, insertPrefix } from './equipment.js';
 import { routing, phoneNames, routeName, routeResult, ruleEditor, ruleVisibility, readRule } from './routing.js';
@@ -9,14 +9,14 @@ import { languages, settingsPage, sectionMenu, formChanges, prepareFields, depen
 import { libraryData, profileEditor, openingRow, prepareAssistant, assistantName } from './profiles.js';
 import { friendlyError, lineSections } from './labels.js';
 import { agentLimitsEditor, clientEditor, passwordEditor, showClientToken } from './clients.js';
-import { phoneServerEditor, phoneServerPanel, deviceStatus, reachable } from './pbx.js';
+import { phoneServerEditor, phoneServerPanel, deviceStatus, reachable, lineReadiness, interruptedStatus } from './pbx.js';
 import { androidGatewaySetup, androidOverview, updateAndroidGateway } from './android-gateway.js';
 
 installPickers();
 const setupClaim = globalThis.location?.hash?.startsWith('#setup=') ? location.hash.slice(7) : '';
 if (setupClaim) history.replaceState(null,'',location.pathname);
 const pages = {
-  overview: 'Overview', calls: 'Call history', voicemails: 'Voicemails', tasks: 'Expected calls', contacts: 'Contacts',
+  overview: 'Overview', calls: 'Call history', postCallInbox: 'Post-call inbox', voicemails: 'Voicemails', tasks: 'Expected calls', contacts: 'Contacts',
   routing: 'Call routing', settings: 'Settings',
 };
 const subtitles = {
@@ -241,13 +241,17 @@ function overview(s) {
           ${d.pending ? html`<span class="pending">Pending setup</span>` : s.stale ? '' : deviceStatus(d)}</button>`) : empty('No phones connected yet.')}
         <div class="foot">${link('Manage extensions','goSettings','extensions')}</div></section>
         ${s.gateways?.length ? html`<section class="panel"><div class="panelhead"><h2>Gateways</h2>${link('Manage','goSettings','gateways')}</div>
-          ${s.gateways.map(g=>g.kind === 'android' && s.androidGateways?.[g.id]?.paired ?
-            androidOverview(g,s.androidGateways[g.id],s.stale ? null : reachable(g)) : html`<div class="line device">
+          ${s.gateways.map(g=>{
+            const line = s.lineHealth?.lines.find(line=>line.id===g.id && line.kind===g.kind);
+            const summary = lineReadiness(line);
+            return g.kind === 'android' && s.androidGateways?.[g.id]?.paired ?
+            androidOverview(g,s.androidGateways[g.id],line?.sip ?? 'unknown',summary) : html`<div class="line device">
             <div>${link(g.name,'gatewayRouting',g.id)}
               ${g.kind === 'android' ? html`<small>${link('Android app setup','androidSetup',g.id)}</small>` :
                 s.stale || !reachable(g) ? html`<small>${link('Device setup','deviceSetup',g.id)}</small>`:''}<small>${g.incoming && g.outgoing ? 'Incoming & outgoing' :
-              g.incoming ? 'Incoming only' : g.outgoing ? 'Outgoing only' : 'Off'}</small></div>
-            ${g.incoming || g.outgoing ? deviceStatus(g,s.stale?'Unknown':'') : ''}</div>`)}
+              g.incoming ? 'Incoming only' : g.outgoing ? 'Outgoing only' : 'Off'}</small>${summary}</div>
+            ${g.incoming || g.outgoing ? deviceStatus(g,s.stale?'Unknown':'') : ''}</div>`;
+          })}
         </section>`:''}
         ${updatePanel(s)}</div></div>`;
   renderLive(content, body);
@@ -282,6 +286,7 @@ async function refresh() {
       else if (section==='storage' && !details.open && $('#storageStatus')) renderLive($('#storageStatus'),storagePanel(settings.manager));
     }
     else if ((page === 'calls' || page === 'voicemails') && $('#results')) await loadCalls();
+    else if (page === 'postCallInbox' && !details.open) await loadInbox();
     else if (page === 'tasks' && !details.open) {
       const current = revision;
       const list = await api('tasks');
@@ -290,8 +295,14 @@ async function refresh() {
   } catch (e) {
     if (!signed || e.name === 'AbortError') return;
     $('#connection').textContent = 'Connection interrupted. Retrying…';
-    if (page === 'overview' && lastStatus) overview({ ...lastStatus, stale:true });
     if (!lastStatus) throw e;
+    lastStatus = interruptedStatus(lastStatus);
+    const android = details.open && $('#androidGatewaySetup');
+    if (android && lastStatus.androidGateways[android.dataset.id]) {
+      updateAndroidGateway(android,lastStatus.androidGateways[android.dataset.id]);
+    }
+    if (page === 'overview') overview(lastStatus);
+    if (page === 'settings' && section==='phones' && settings?.pbx) updatePhoneServer(settings.pbx);
   } finally {
     refreshing = false;
     if (again) { again = false; void refresh().catch(report); }
@@ -400,6 +411,13 @@ function discard() {
   return !dirty || confirm('Discard your unsaved edits?');
 }
 
+let inboxRequest = 0;
+async function loadInbox() {
+  const seq = ++inboxRequest, current = revision;
+  const data = await api('postCallInbox');
+  if (current === revision && seq === inboxRequest) renderLive(content,postCallInbox(data));
+}
+
 async function navigate(next, force = false, filters = {}) {
   if (!force && !discard()) return;
   if (next==='schedules') { section=next; next='settings'; }
@@ -427,6 +445,7 @@ async function navigate(next, force = false, filters = {}) {
     if (lastStatus) overview(lastStatus);
     return refresh();
   }
+  if (page === 'postCallInbox') return loadInbox();
   if (page === 'voicemails') actions.innerHTML = button('Voicemail settings','goSettings','voicemail','','settings');
   if (page === 'calls' || page === 'voicemails') return searchCalls();
   const data = await api(page==='routing' ? 'settings' : page);
@@ -802,6 +821,16 @@ async function action(name,id,target) {
     case 'removeEntry':
       edited(target.closest('.setting'));
       return target.closest('.entry').remove();
+    case 'reviewed':
+    case 'dismissed': {
+      try {
+        await api('saveCallReview',{id,disposition:name});
+        notify(name === 'reviewed' ? 'Call marked reviewed.' : 'Call dismissed.');
+      } finally {
+        if (page === 'postCallInbox' && signed) await loadInbox();
+      }
+      return;
+    }
     case 'call': {
       const current = revision;
       const data = await api('call',{id});
@@ -1049,6 +1078,15 @@ async function submit(form) {
       return notify('Saved.');
     }
     case 'settings': return apply(formChanges(form),promptChanges(form));
+    case 'previewCall': {
+      const result = await api('previewCall',data);
+      if (form.isConnected && JSON.stringify(data)===JSON.stringify(values(form))) {
+        form.querySelector('output').innerHTML = html`<small>${result.line==='unknown'
+          ? 'Line unknown until dialling. Eligible setups' : 'Planned setup'}</small>
+          ${result.candidates.map(setupSummary)}`;
+      }
+      return;
+    }
     case 'rates': {
       const changes = {};
       const lineName = id=>settings.system.gateways.find(g=>g.id===id)?.name || 'Gateway';
@@ -1151,7 +1189,8 @@ document.addEventListener('input', ({target}) => {
     }
     dependencies();
     if ($('#rates')) $('#preview').replaceChildren();
-  } else if (target.closest('#rates')) $('#preview').replaceChildren();
+  } else if (target.closest('#previewCall')) $('#previewCall output').replaceChildren();
+  else if (target.closest('#rates')) $('#preview').replaceChildren();
 });
 
 async function run(control, work) {

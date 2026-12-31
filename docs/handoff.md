@@ -9,7 +9,7 @@ The voice agent can transfer a call to your phone mid-call. It is off by default
 | `off` | The voice agent has no handoff tools |
 | `warm` | The other party is put on hold, your phone rings, the agent briefs you in a sentence or two, then connects you and leaves |
 | `cold` | As warm, but you're connected as soon as you answer, with no brief |
-| `monitored` | As warm, but the agent stays on the line, muted, and keeps transcribing until the monitoring limit or hangup, whichever comes first |
+| `monitored` | As warm, then local Cohere transcribes until the monitoring limit or hangup |
 
 Set the mode per call with `make_call`'s `handoff` argument. Without it, outbound calls use `HANDOFF_DEFAULT_MODE`
 and inbound calls use `HANDOFF_INBOUND_MODE` (both default to `off`). Handoffs are available on calls with third parties.
@@ -41,7 +41,7 @@ Check the consent rules in your jurisdiction before using this feature.
 - Pick up to hear both sides. Your microphone and keypad stay private. Hang up or let the phone ring out
   after `HANDOFF_RING_SECONDS` and the agent carries on.
 - Press `*` to join the conversation immediately. Change `LIVE_LISTEN_TAKEOVER_KEY` to a digit or `"#"` if you prefer.
-  The agent leaves unless the call uses `monitored` mode, in which case it keeps transcribing on mute.
+  The agent leaves. In `monitored` mode local transcription continues when available.
 - When the agent or operator starts a transfer, it uses the same phone, even if it’s still ringing.
   Warm and monitored transfers still give you a private briefing. Cold transfers put you straight through.
 
@@ -59,7 +59,7 @@ Set `make_call.handoff_on_human` to `warm` for a private brief or `cold` to conn
 The selected mode must be [allowed](#handoff-permissions). The bridge validates it before dialling.
 The call's usual agent-initiated `handoff` mode is a separate setting.
 
-The bridge listens silently until the call’s `maximum_duration` limit. It can select an announced operator or
+Live screening requires [local recognition](local-speech.md#local-companions). The bridge listens silently until the call’s `maximum_duration` limit. It can select an announced operator or
 customer-service option from an English keypad menu, up to three selections, and waits through queue
 announcements. For intermediate prompts, pass `menu_choices` such as `["English", "reservations"]`.
 The bridge matches each label to an announced key in order, then listens for the operator option.
@@ -78,6 +78,45 @@ a short message. With a callback task and an approved return number, it asks the
 that number. The existing `handoff_unanswered` event carries the message and linked task ID when
 available. The agent attempts the owner ring once per call.
 
+## Wait for a human after a menu
+
+For a mixed keypad and spoken menu, start a [listen call](mcp.md#outbound-call-modes).
+Use manual controls until the queue starts. If the owner requested a transfer on human
+answer, call `wait_for_human` with `call_id`, `on_human: "cold_handoff"` and `confirm: true`.
+This requires cold transfer, `calls:control`, `calls:transcript` and the assigned agent, if any.
+The tool returns immediately. Pass its `next_seq` as `since_seq` to
+[`wait_for_call_event`](mcp.md#operator-questions) with the same call ID and `calls:read`.
+Keep following [caller transcripts](mcp.md#transcript-waits) alongside these events.
+If the client can run only one wait at a time, alternate short event waits with transcript snapshots.
+
+When the provider reports speech boundaries, a greeting must match the ID of the
+latest turn started after arming. Late or unidentifiable transcripts remain readable
+but cannot trigger a transfer. If the provider supplies neither turn boundaries nor
+IDs, the bridge can only use transcript arrival order.
+
+The bridge checks for English greetings, waits 900 ms for a possible
+continuation and attempts one cold transfer. Further speech
+can invalidate a greeting. No additional voice session opens. Detection is approximate.
+A recording can sound human and an unfamiliar greeting may be missed. Keep supervising
+until connected or the call ends. The original duration limit still applies.
+
+| Situation | Operator action |
+|---|---|
+| A person has already answered | Use the authorised `handoff_call` directly. Detection does not replay earlier transcripts. |
+| More menu prompts or a missed human greeting | Send `on_human: "cancel"` with the call ID before using manual controls. Check `get_call_status` for `waiting_for_human: true` or a transfer in progress. |
+| Transfer already started | Check handoff status. Cancelling detection cannot recall a ring. |
+| Stop requested | Use `hang_up` immediately. Do not redial. |
+| Access revoked before dialling | Detection stops. If hold setup has begun, the transfer fails with `access_revoked` and the bridge returns the caller from hold without ringing the owner. |
+| Owner misses the ring | Listening resumes without an automatic retry. Ask before another attempt. |
+
+### Synthetic verification
+
+Use the [mock workflow](../CONTRIBUTING.md#development) and
+[`scripted-check.ts`](../bridge/test/scripted-check.ts). Verify that a fresh greeting
+rings once after rearming, while delayed greetings, ambiguous turn IDs and split
+announcements leave the owner phone silent. Revoke access during hold setup and
+check that the caller returns to the original bridge with transcription active.
+
 ## What happens
 
 ```mermaid
@@ -93,7 +132,7 @@ sequenceDiagram
     A->>O: brief (warm / monitored)
     B->>R: joined with you
     B->>O: private connection tone (if enabled)
-    Note over A: warm/cold: agent leaves<br/>monitored: agent stays muted, transcribing
+    Note over A: warm/cold: agent leaves<br/>monitored: local ASR takes over
   else no answer, busy or unavailable
     B->>R: back to the agent
     A->>R: takes a message (take_message)
@@ -109,9 +148,9 @@ sequenceDiagram
 - The other party hears Asterisk's ring tone while you answer and during the private brief.
   Set `HANDOFF_WAIT_AUDIO=music` for [hold music](asterisk.md#hold-music) or `silence` for a quiet wait.
 - If the brief reaches `HANDOFF_BRIEF_MAX_SECONDS`, the bridge cuts it short. It confirms the AI is muted in Asterisk before reconnecting the caller. If isolation fails or the owner drops during the private brief, the call ends to protect the conversation. An unanswered ring still returns to the agent.
-- Monitored stops listening after `HANDOFF_MONITOR_MAX_SECONDS`; the call itself continues. While monitoring, the
-  agent's audio is muted, anything it starts saying is cancelled and its tool calls are ignored. After the brief both
-  voices are transcribed as one `caller` stream.
+- Live monitored transfers close the remote session after the brief. Local Cohere transcribes
+  both voices as one `caller` stream. If recognition is unavailable or the monitoring limit
+  (`HANDOFF_MONITOR_MAX_SECONDS`) expires, the call continues without transcription.
 - After a successful handoff the bridge clears its agent timer. Any PBX or gateway limit can still end the call. The outcome is `handed_off`.
 
 ## Progress

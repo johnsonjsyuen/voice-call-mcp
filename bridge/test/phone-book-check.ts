@@ -54,7 +54,11 @@ fs.writeFileSync(trusted, '[]');
 
 const ari = Object.assign(new EventEmitter(), { connected: true, originate: async () => ({}) });
 const calls = new CallManager(ari as unknown as Ari);
+const preview = calls.previewCall({destination:'1001',objective:'synthetic'});
+assert(preview.candidates[0].context.includes('phone_book'));
+assert.doesNotMatch(JSON.stringify(preview),/Zoë|weekday preference|desk only|1001/);
 const rec = await calls.makeCall({ destination: '1001', objective: 'test', confirm: true });
+assert.deepEqual(rec.setupReceipt?.selected,preview.candidates[0]);
 const runtime = calls.calls.get(rec.id)!;
 const session = (calls as any).sessionConfig(runtime);
 assert.ok(session.tools.some((tool: { name: string }) => tool.name === 'suggest_contact'));
